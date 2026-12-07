@@ -162,33 +162,40 @@ export default class MobileRelay extends View {
 
   applyTransport(kind, cx) {
     const s = this.state;
-    const script = {
-      temporary: "plugin-choose-transport.sh temporary",
-      stable: s.env.CLOUDFLARED_CONFIG ? "install-service.sh" : "plugin-install-service.sh",
-      community: "plugin-choose-transport.sh community",
-      "tailscale-on": "tailscale-setup.sh",
-      "tailscale-off": "tailscale-off.sh",
+    const spec = {
+      temporary: { script: "plugin-choose-transport.sh temporary" },
+      stable: { script: s.env.CLOUDFLARED_CONFIG ? "install-service.sh" : "plugin-install-service.sh" },
+      community: { script: "plugin-choose-transport.sh community" },
+      // Tailscale's setup insists on a TTY for its confirmation; a pty answers it.
+      "tailscale-on": { script: "tailscale-setup.sh", pty: true },
+      "tailscale-off": { script: "tailscale-off.sh" },
     }[kind];
-    if (!script || s.switchBusy) return;
+    if (!spec || s.switchBusy) return;
+    const script = spec.script;
     const label = {
       temporary: "Cloudflare 临时隧道", stable: "Cloudflare 固定隧道",
       community: "WebRTC 社区网关", "tailscale-on": "Tailscale", "tailscale-off": "关闭 Tailscale",
     }[kind];
-    // Tailscale's setup asks on stdin; the pane already confirmed.
-    const env = kind === "tailscale-on" ? "HERDR_TAILSCALE_YES=1 " : "";
+
     s.pending = "";
     s.switchBusy = true;
     s.switchMsg = `正在切换到${label}…`;
     cx.notify();
     cx.spawn(async (cx2) => {
       try {
+        const cmd = spec.pty
+          ? `printf 'y\\n' | script -q /dev/null bash -c 'bash ${script}; echo "EXITCODE:$?"'`
+          : `bash ${script} 2>&1`;
         const r = await exec("bash", [
           "-lc",
-          `cd '${RELEASE_RELAY()}' && ${env}bash ${script} 2>&1 | tail -n 3`,
+          `cd '${RELEASE_RELAY()}' && ${cmd}`,
         ], { timeout: 120000 });
-        const last = (r.stdout || "").trim().split("\n").filter(Boolean).pop() || "已执行";
-        const ok = r.code === 0;
-        s.switchMsg = `${label}${ok ? "：" : "失败："}${last}`;
+        const lines = (r.stdout || "").split("\n").map((x) => x.replace(/\r/g, "").trim()).filter(Boolean);
+        const codeLine = lines.find((l) => l.startsWith("EXITCODE:"));
+        const code = codeLine ? Number(codeLine.slice("EXITCODE:".length)) : r.code;
+        const last = lines.filter((l) => !l.startsWith("EXITCODE:") && !l.startsWith("^D") && l !== "y").pop() || "已执行";
+        const ok = code === 0;
+        s.switchMsg = `${label}${ok ? "：" : " 失败："}${last}`;
         notify({
           title: "Mobile Relay",
           body: ok ? `${label} 切换完成` : `${label} 切换失败`,
