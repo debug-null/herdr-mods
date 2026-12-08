@@ -44,6 +44,69 @@ const fileIcon = (path) => {
   return ["mods/files/file.svg", "muted"];
 };
 
+// git diff --numstat -z → path → {add, del, binary}
+function numstats(r) {
+  const map = {};
+  for (const entry of (r.stdout ?? "").split("\0")) {
+    const [a, d, ...parts] = entry.split("\t");
+    if (!parts.length) continue;
+    map[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
+  }
+  return map;
+}
+
+// Index mode 160000 is a gitlink: that path is a submodule, not a file.
+async function gitlinks(git) {
+  const r = await git(["ls-files", "--stage", "-z"]);
+  const out = new Map();
+  for (const entry of (r.stdout ?? "").split("\0")) {
+    const m = /^(\d{6}) ([0-9a-f]+) \d+\t(.*)$/.exec(entry);
+    if (m && m[1] === "160000") out.set(m[3], m[2]);
+  }
+  return out;
+}
+
+// git submodule status → path → flag ('+' = the checkout is on another commit).
+async function submoduleFlags(git) {
+  const r = await git(["submodule", "status"]);
+  const out = new Map();
+  for (const line of (r.stdout ?? "").split("\n")) {
+    const m = /^([+\-U ])([0-9a-f]+)\s+(\S+)/.exec(line.trim());
+    if (m) out.set(m[3], m[1]);
+  }
+  return out;
+}
+
+// The files a submodule changed, with their paths prefixed by the submodule's.
+// Each row remembers the repo it belongs to, so diffs and discards run there.
+async function insideSubmodule(dir, prefix, on, depth) {
+  const staged = [], files = [];
+  if (depth > 4) return { staged, files };
+  const git = (args) => exec("git", [...READ, ...args], { cwd: dir, on });
+  const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+  if (status.code !== 0) return { staged, files };
+  const links = await gitlinks(git);
+  const work = numstats(await git(["diff", "--numstat", "-z", "--no-renames"]));
+  const cached = numstats(await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]));
+  for (const entry of status.stdout.split("\0").filter(Boolean)) {
+    const xy = entry.slice(0, 2), x = xy[0], y = xy[1], path = entry.slice(3);
+    // A submodule of a submodule: keep going.
+    if (links.has(path)) {
+      const inner = await insideSubmodule(`${dir}/${path}`, `${prefix}${path}/`, on, depth + 1);
+      staged.push(...inner.staged); files.push(...inner.files);
+      continue;
+    }
+    const stat = work[path] ?? cached[path];
+    const row = { path: `${prefix}${path}`, fresh: false, conflict: false, add: stat?.add ?? 0, del: stat?.del ?? 0, binary: Boolean(stat?.binary), gitDir: dir, gitPath: path, nested: true };
+    if (xy === "??") { row.status = "?"; row.fresh = true; files.push(row); continue; }
+    if (x === "U" || y === "U" || xy === "AA" || xy === "DD") { row.status = "U"; row.conflict = true; files.push(row); continue; }
+    row.status = y !== " " && y !== "?" ? y : x;
+    if (x !== " " && x !== "?") staged.push(row);
+    if (y !== " " && y !== "?") files.push(row);
+  }
+  return { staged, files };
+}
+
 export default class Changes extends View {
   init(_props, cx) {
     // Confirm dialog: discard is destructive, so ask before restore/clean.
@@ -118,26 +181,30 @@ export default class Changes extends View {
         if (status.code !== 0) throw new Error(status.stderr);
         const head = await git(["rev-parse", "--verify", "HEAD"]);
         // Index vs HEAD feeds the staged group, worktree vs index the changes group.
-        const numstat = async (args) => {
-          const r = await git(args), map = {};
-          if (r.code !== 0) throw new Error(r.stderr);
-          for (const entry of r.stdout.split("\0")) {
-            const [a, d, ...parts] = entry.split("\t");
-            if (!parts.length) continue;
-            map[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
-          }
-          return map;
-        };
+        const numstat = async (args) => numstats(await git(args));
         const stagedStats = await numstat(["diff", "--cached", "--numstat", "-z", "--no-renames"]);
         const workStats = await numstat(["diff", "--numstat", "-z", "--no-renames"]);
+        const links = await gitlinks(git);
+        const pointers = await submoduleFlags(git);
         const staged = [], files = [];
         const entries = status.stdout.split("\0").filter(Boolean);
         for (const entry of entries.slice(0, 1000)) {
           const xy = entry.slice(0, 2), x = xy[0], y = xy[1], path = entry.slice(3);
-          if (x === "U" || y === "U" || xy === "AA" || xy === "DD") { files.push({ path, status: "U", fresh: false, conflict: true, add: 0, del: 0 }); continue; }
-          if (xy === "??") { files.push({ path, status: "?", fresh: true, add: 0, del: 0 }); continue; }
-          if (x !== " " && x !== "?") staged.push({ path, status: x, ...(stagedStats[path] ?? { add: 0, del: 0 }) });
-          if (y !== " " && y !== "?") files.push({ path, status: y, fresh: false, ...(workStats[path] ?? { add: 0, del: 0 }) });
+          // A submodule: show the pointer, and the files it changed underneath.
+          if (links.has(path)) {
+            const inner = await insideSubmodule(`${root}/${path}`, `${path}/`, on, 1);
+            staged.push(...inner.staged); files.push(...inner.files);
+            // M = it sits on another commit, m = its files changed, ? = untracked inside it.
+            const letter = pointers.get(path) === "+" ? "M" : inner.files.some((f) => f.status !== "?") ? "m" : inner.files.length ? "?" : "m";
+            const row = { path, status: letter, fresh: false, conflict: false, add: 0, del: 0, binary: false, gitDir: root, gitPath: path, gitlink: true };
+            if (x !== " " && x !== "?") staged.push(row);
+            if (y !== " " && y !== "?") files.push(row);
+            continue;
+          }
+          if (x === "U" || y === "U" || xy === "AA" || xy === "DD") { files.push({ path, status: "U", fresh: false, conflict: true, add: 0, del: 0, gitDir: root, gitPath: path }); continue; }
+          if (xy === "??") { files.push({ path, status: "?", fresh: true, add: 0, del: 0, gitDir: root, gitPath: path }); continue; }
+          if (x !== " " && x !== "?") staged.push({ path, status: x, ...(stagedStats[path] ?? { add: 0, del: 0 }), gitDir: root, gitPath: path });
+          if (y !== " " && y !== "?") files.push({ path, status: y, fresh: false, ...(workStats[path] ?? { add: 0, del: 0 }), gitDir: root, gitPath: path });
         }
         const br = await git(["branch", "--show-current"]);
         const ab = await git(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]);
@@ -160,15 +227,17 @@ export default class Changes extends View {
 
   // Self-contained diff loader: everything it needs rides in `d` (overlay props).
   async diffLines(d) {
+    // A file inside a submodule lives in that submodule's repo: run git there.
+    const cwd = d.gitDir ?? d.root, target = d.gitPath ?? d.path;
     if (d.fresh) {
-      const text = await readTextFile(`${d.root}/${d.path}`, { on: d.on }).catch(() => null);
+      const text = await readTextFile(`${cwd}/${target}`, { on: d.on }).catch(() => null);
       if (text === null) return ["无法预览此文件（二进制、过大或不可读）"];
       if (text.includes("\0")) return ["二进制文件 · 无文本差异"];
       const n = countLines(text); d.add = n;
       return [`@@ -0,0 +1,${n} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map((l) => `+${l.length > 4000 ? `${l.slice(0, 4000)}…` : l}`)];
     }
     // Staged rows show index vs HEAD; change rows show worktree vs index.
-    const r = await exec("git", [...READ, "diff", ...(d.staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", d.path], { cwd: d.root, on: d.on });
+    const r = await exec("git", [...READ, "diff", ...(d.staged ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", target], { cwd, on: d.on });
     if (r.code !== 0) throw new Error(r.stderr);
     const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
     if (first < 0) return [d.binary ? "二进制文件已更改" : "无可用文本差异"];
@@ -181,17 +250,18 @@ export default class Changes extends View {
     this.diffWidth = Math.max(300, ...this.rows.map(row => (row.text.length + 1) * 7 + 50));
   }
 
-  pick(path, staged, cx) {
+  pick(f, staged, cx) {
+    const path = f.path;
     const id = `${staged ? "s" : "u"}:${path}`;
     if (this.open === id) {
       this.open = null;
       if (this.diffWin) { closeOverlay(this.diffWin); this.diffWin = null; }
     } else {
       this.open = id; this.note = null;
-      const f = (staged ? this.staged : this.files).find((x) => x.path === path), parts = path.split("/");
+      const parts = path.split("/");
       // Same key replaces the floating window in place; it also reopens where it was last dropped.
       this.diffWin = openOverlay({ mod: "changes-scm", kind: "window", key: "changes-diff", width: 780, height: 560,
-        props: { diff: { path, name: parts.pop(), dir: parts.join("/"), staged, fresh: Boolean(f?.fresh), binary: Boolean(f?.binary), add: f?.add ?? 0, del: f?.del ?? 0, root: this.root, on: this.on ?? null } } });
+        props: { diff: { path, name: parts.pop(), dir: parts.join("/"), staged, fresh: Boolean(f.fresh), binary: Boolean(f.binary), add: f.add ?? 0, del: f.del ?? 0, root: this.root, on: this.on ?? null, gitDir: f.gitDir ?? this.root, gitPath: f.gitPath ?? path } } });
     }
     cx.notify();
   }
@@ -200,12 +270,20 @@ export default class Changes extends View {
     if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
     // Staged entries commit alone; with nothing staged the commit covers all changes.
-    const steps = [...(this.staged?.length ? [] : [["add", "-A"]]), ["commit", "-m", message]];
+    // Files inside a submodule belong to that submodule's repo: commit there first.
+    const nested = [...new Set((this.staged ?? []).filter((f) => f.nested).map((f) => f.gitDir))];
+    const outerStaged = (this.staged ?? []).filter((f) => !f.nested).length;
+    const steps = [...(outerStaged ? [] : [["add", "-A"]]), ["commit", "-m", message]];
     if (mode === "push") steps.push(["push"]);
     if (mode === "sync") steps.push(["pull", "--rebase", "--autostash"], ["push"]);
     this.busy = true; this.note = null; this.commitMenu = false;
     cx.spawn(async (cx) => {
       try {
+        // Commit the submodules first: the outer repo points at their new commits.
+        for (const dir of nested) {
+          const r = await exec("git", ["commit", "-m", message], { cwd: dir, on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
         for (const args of steps) {
           const r = await exec("git", args, { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
@@ -217,9 +295,9 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  gitOp(cx, label, argList) {
+  gitOp(cx, label, argList, cwd) {
     if (!this.root || this.busy) return;
-    const root = this.root, on = this.on, context = this.context;
+    const root = cwd ?? this.root, on = this.on, context = this.context;
     const network = ["获取", "拉取", "推送"].includes(label);
     this.busy = true; this.note = null; this.repoMenu = false; this.syncing = network;
     cx.spawn(async (cx) => {
@@ -241,23 +319,28 @@ export default class Changes extends View {
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 
-  stage(cx, path) { this.gitOp(cx, "暂存", [["add", "--", path]]); }
+  stage(cx, f) { this.gitOp(cx, "暂存", [["add", "--", f.gitPath ?? f.path]], f.gitDir); }
   stageAll(cx) { this.gitOp(cx, "暂存", [["add", "-A"]]); }
-  unstage(cx, path) { this.gitOp(cx, "取消暂存", this.hasHead ? [["restore", "--staged", "--", path]] : [["rm", "-r", "--cached", "-q", "--", path]]); }
+  unstage(cx, f) {
+    const p = f.gitPath ?? f.path;
+    const steps = f.nested || this.hasHead ? [["restore", "--staged", "--", p]] : [["rm", "-r", "--cached", "-q", "--", p]];
+    this.gitOp(cx, "取消暂存", steps, f.gitDir);
+  }
   unstageAll(cx) { this.gitOp(cx, "取消暂存", this.hasHead ? [["reset", "-q"]] : [["rm", "-r", "--cached", "-q", "--", "."]]); }
 
   // Minus on a staged row only unstages. Discard (restore/clean) is the × on Changes rows.
   // restore -- path discards worktree vs index (unstaged only); clean removes untracked.
-  discardSteps({ path, fresh, all, hasHead }) {
+  discardSteps({ path, fresh, all, hasHead, gitPath }) {
+    const p = gitPath ?? path;
     if (all) {
       const steps = [];
       if (hasHead) steps.push(["restore", "--", "."]);
       steps.push(["clean", "-fd", "--", "."]);
       return steps;
     }
-    if (fresh) return [["clean", "-fd", "--", path]];
+    if (fresh) return [["clean", "-fd", "--", p]];
     if (!hasHead) return [];
-    return [["restore", "--", path]];
+    return [["restore", "--", p]];
   }
 
   askDiscard(cx, opts) {
@@ -280,7 +363,8 @@ export default class Changes extends View {
               ? "未跟踪的文件将被删除。通常不可撤销。"
               : "工作区修改将还原到索引中的内容，未暂存的改动会丢失。",
           all: Boolean(opts.all), path: opts.path ?? null, fresh: Boolean(opts.fresh),
-          hasHead: Boolean(this.hasHead), root: this.root, on: this.on ?? null,
+          hasHead: opts.nested ? true : Boolean(this.hasHead), root: this.root, on: this.on ?? null,
+          gitDir: opts.gitDir ?? this.root, gitPath: opts.gitPath ?? opts.path ?? null,
         },
       },
     });
@@ -301,7 +385,7 @@ export default class Changes extends View {
       try {
         // restore + clean for "all" must both attempt: a restore miss (nothing tracked) must not block clean.
         for (const args of steps) {
-          const r = await exec("git", args, { cwd: c.root, on: c.on });
+          const r = await exec("git", args, { cwd: c.gitDir ?? c.root, on: c.on });
           if (r.code !== 0) errors.push((r.stderr || r.stdout).trim() || args.join(" "));
         }
         if (errors.length === steps.length) throw new Error(errors.join("; "));
@@ -361,10 +445,13 @@ export default class Changes extends View {
   }
 
   fileRow(f, staged, t) {
-    const parts = f.path.split("/"), name = parts.pop(), [icon, tint] = fileIcon(f.path), oid = `${staged ? "s" : "u"}:${f.path}`;
+    const parts = f.path.split("/"), name = parts.pop();
+    // A submodule is a pointer, not a file: give it the branch icon.
+    const [icon, tint] = f.gitlink ? ["mods/workspace-chrome/git-branch.svg", "muted"] : fileIcon(f.path);
+    const oid = `${staged ? "s" : "u"}:${f.path}`;
     return h_flex().id(`change-${oid}`).h(26).flex_none().px(8).gap(7).items_center().rounded(6).cursor_pointer()
       .when(this.open === oid, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.pick(f.path, staged, cx))
+      .on_click((_e, cx) => this.pick(f, staged, cx))
       .child(svg(icon).size(14).flex_none().text_color(t[tint] ?? t.muted))
       .child(h_flex().flex_1().min_w(0).gap(5).items_baseline()
         .child(div().max_w(160).truncate().child(name))
@@ -373,12 +460,12 @@ export default class Changes extends View {
       .when(!f.conflict, (e) => e.child(div().size(18).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(staged ? t.ansi1 : t.ansi2)).tooltip(staged ? "取消暂存" : "暂存")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); staged ? this.unstage(cx, f.path) : this.stage(cx, f.path); })
+        .on_click((_e, cx) => { cx.stop_propagation(); staged ? this.unstage(cx, f) : this.stage(cx, f); })
         .child(svg(`mods/workspace-chrome/${staged ? "minus" : "plus"}.svg`).size(12))))
       .when(!staged && !f.conflict, (e) => e.child(div().size(18).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.ansi1)).tooltip(f.fresh ? "删除未跟踪文件" : "丢弃更改")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); this.askDiscard(cx, { path: f.path, fresh: Boolean(f.fresh), conflict: Boolean(f.conflict) }); })
+        .on_click((_e, cx) => { cx.stop_propagation(); this.askDiscard(cx, { path: f.path, fresh: Boolean(f.fresh), conflict: Boolean(f.conflict), gitDir: f.gitDir, gitPath: f.gitPath, nested: Boolean(f.nested) }); })
         .child(svg("mods/workspace-chrome/x.svg").size(12))))
       .child(div().w(14).flex_none().text_right().text_size(11).text_color(f.status === "A" || f.status === "?" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : f.status === "R" ? t.ansi4 : t.blocked).child(f.status));
   }
