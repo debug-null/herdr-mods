@@ -26,7 +26,6 @@ echo "==> 同步 mods / layouts / themes..."
 rsync -a --exclude='gpui-kit.d.ts' --exclude='jsconfig.json' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
   "$SRC/mods/" "$APP/mods/"
 cp "$SRC/layouts/scm.json" "$APP/layouts/scm.json"
-[ -f "$SRC/layouts/main-usage.json" ] && cp "$SRC/layouts/main-usage.json" "$APP/layouts/main-usage.json"
 rsync -a "$SRC/themes/" "$APP/themes/"
 cp "$SRC/keys.json" "$APP/keys.json"
 

@@ -1,7 +1,7 @@
 {
-  "place": "none",
-  "cloned_from": {
+  "place": "panel",
+  "panel": {
     "name": "files",
-    "version": "0.1.11"
+    "title": "文件与更改"
   }
 }

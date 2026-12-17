@@ -10,7 +10,6 @@ const ACTION_ZH = {
   "board-entry.open": { group: "自定义工作台", label: "打开项目看板（Board）" },
   "sched-entry.open": { group: "自定义工作台", label: "打开定时任务（Scheduler）" },
   "status-pro.prompts": { group: "自定义工作台", label: "打开高频 Prompt 指令库" },
-  "status-pro.skills": { group: "自定义工作台", label: "打开技能管理中心（Skills）" },
   "status-pro.keybinds": { group: "自定义工作台", label: "打开可视化快捷键速查墙" },
   "status-pro.theme": { group: "自定义工作台", label: "一键切换主题与外观" },
   "mod.open:herdr-web-browser": { group: "自定义工作台", label: "打开 Chromium 浏览器菜单" },

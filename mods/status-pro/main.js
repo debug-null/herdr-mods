@@ -108,7 +108,6 @@ export default class StatusPro extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "prompts") this.openPrompts();
-        else if (c === "skills") this.openSkills();
         else if (c === "keybinds") this.openKeybinds();
         else if (c === "theme") this.openThemePicker();
         else if (c === "timer") this.openTimerPopup();
@@ -176,11 +175,6 @@ export default class StatusPro extends View {
       width: 640,
       height: 560,
     });
-  }
-
-  openSkills() {
-    run("layout.select", { stack: "panel-body", child: "skills" });
-    run("layout.show", { id: "panel" });
   }
 
   openKeybinds() {
@@ -641,16 +635,7 @@ export default class StatusPro extends View {
           ])
       )
       .child(div().flex_1())
-      // Right: Skills + Prompts + Focus Timer + Quick Theme + Keybinds + Command Palette
-      .child(
-        pill(
-          "st-skills",
-          "layers",
-          "技能",
-          "打开技能管理中心 (⌘⇧S)",
-          () => this.openSkills()
-        )
-      )
+      // Right: Prompts + Focus Timer + Quick Theme + Keybinds + Command Palette
       .child(
         pill(
           "st-prompts",

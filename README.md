@@ -1,6 +1,6 @@
 # herdr-mods
 
-Personal [Herdr Desktop](https://herdr.dev) mod suite — 一套深度定制、全中文优化的 AI Coding Agent 桌面工作台套件（项目看板、后台定时任务、跨机每日会话反思、技能管理、图片插针批注、指令库、可视化快捷键墙与 6 套精调主题），开箱即可同步到任意 Mac。
+Personal [Herdr Desktop](https://herdr.dev) mod suite — 一套深度定制、全中文优化的 AI Coding Agent 桌面工作台套件（项目看板、后台定时任务、跨机每日会话反思、文件与 Git 更改一体化面板、图片插针批注、指令库、可视化快捷键墙与 6 套精调主题），开箱即可同步到任意 Mac。
 
 Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-null/herdr-open-in-editor) (now included under `mods/open-in-editor`).
 
@@ -11,8 +11,9 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 | 模块 | 说明 | 快捷入口 |
 |---|---|---|
 | `mods/board` + `mods/board-entry` | **5 列项目看板（Trello 风格）**：灵感池 → 待开发 → 进行中 → 待验收 → 已完成；支持 GPU 弹簧物理拖拽跨列与排序、宽/半屏(3+2 网格)/窄屏自适应、行内回车极速建卡、实时同步活跃 Agent 会话、一键「立即/定时派给 Agent」 | 左侧栏顶部 `Board` · `⌘⇧K` 打开 · `⌘⇧I` 全局闪记 |
-| `mods/sched` + `mods/sched-entry` | **后台定时任务系统**：常驻 `herdr-core` 引擎（关窗照跑）、支持 Shell / 发消息 / 启动新 Agent、12 条运行历史与输出查看、内置命令速查弹窗、常驻侧栏 Toast 告警 | 左侧栏底部 `Scheduler` · `⌘⇧J` |
-| `mods/status-pro` | **增强底部状态栏**：macOS Dock 未回复红点 (`setBadge`) + 动态窗口标题 + 一键换肤浮窗 + 极简番茄专注计时器 + 技能/指令库/快捷键入口 | 窗口底部状态栏 |
+| `mods/sched` + `mods/sched-entry` | **后台定时任务系统**：常驻 `herdr-core` 引擎（关窗照跑）、支持 Shell / 发消息 / 启动新 Agent、12 条运行历史与输出查看、内置命令速查弹窗、常驻侧栏 Toast 告警 | 左侧栏底部 `定时` · `⌘⇧J` |
+| `mods/mobile-relay` + `mods/mobile-relay-entry` | **Mobile Relay 状态与启动器**：与 `定时` 并排收紧在左侧栏底部一行 | 左侧栏底部 `Relay` |
+| `mods/status-pro` | **增强底部状态栏**：macOS Dock 未回复红点 (`setBadge`) + 动态窗口标题 + 一键换肤浮窗 + 极简番茄专注计时器 + 指令库/快捷键入口 | 窗口底部状态栏 |
 | `mods/prompts` | **高频 Prompt 指令库**：Raycast 风格搜索、分类筛选、键盘 `↑↓ + ↵` 一键发送给当前聚焦 Agent、增删改置顶（持久化 `prompts.json`） | `⌘⇧Y` · 状态栏 `指令库` |
 | `mods/keybinds` | **中文可视化快捷键速查墙**：实时读取 `keys.json` 分区展示 macOS 立体键帽，支持搜索与点击直接执行 | `⌘⇧/` · 状态栏 `快捷键` |
 | `mods/spaces-icons` | **真实项目图标侧栏**：自动发现 `.herdr/icon.*` / SVG / PNG / favicon，`.ico` 自动用 `sips` 转高清 64×64 PNG 缓存 | 左侧 `Spaces` 列表 |
@@ -21,14 +22,13 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 
 | 模块 | 说明 |
 |---|---|
-| `mods/files-md` + `mods/md-preview` | 文件浏览器 + **跨项目全文内容/文件名搜索**（`rg` 优先、无 `rg` 降级 `grep`）+ **文件内实时查找高亮（`⌘F`）** + Markdown 预览 |
-| `mods/changes-scm` | Git 变更管理与 Diff 浮窗 |
+| `mods/files-md` + `mods/md-preview` | **文件与 Git 更改一体化面板**：顶部 `文件 \| 更改 (N)` 分段切换；目录树彩色文件图标 + Git 标态与父目录脏圆点 + 拖拽路径到终端 + 跨项目全文/文件名搜索 + 文件内查找高亮（`⌘F`）+ Markdown 预览 + 「仅更改」过滤；更改页支持暂存/丢弃/提交/Push/Sync、子模块递归、**多仓库检测（顶层 + 子模块 + 2 层内嵌套仓库，顶部仓库切换条，每个仓库独立暂存/提交）**、**树形 / 扁平视图切换**、**行内悬停显示 看文件 / 暂存 / 丢弃**、可折叠提交区、浮动 Diff 窗与「查看文件 ↔ 看 Diff」互跳、`[` / `]` 上下个文件导航与 Diff 内暂存切换 |
 | `mods/history` | 跨机多 Agent 会话历史（Claude / Codex / Cursor / Devin / Pi / OpenCode / Antigravity），自动过滤 `claude-mem` 噪音、支持时间分组、全局天数切换、会话内搜索与纯对话切换、一键复制恢复命令 |
-| `mods/web` | 网页预览 & Chromium (`herdr-web-browser`) 联动面板：本机监听端口探测、前进后退、收藏书签、SPA 自动识别、一键发页面/截图给 Agent |
-| `mods/actions` | 工作区快捷动作面板：支持新标签/右侧分屏/当前终端、全局/项目绑定，并自动探测 `package.json` / `justfile` / `Makefile` 脚本 |
-| `mods/image-annotate` | **图片预览 & 图上插针批注**：自动发现最近截图/项目图片、支持拖入图片，点击任意位置插编号红针写意见，`⌘↵` 一键带精确坐标发回 Agent |
-| `mods/skills` | **中文技能管理右侧面板**：扫描 `~/.agents` / Claude / Cursor / Codex / 当前项目技能，三端软链状态检查与一键同步、渲染 `SKILL.md`、一键让 Agent 调用（`⌘⇧S`） |
-| `mods/tabs-history` | 顶栏标签页与右侧 7 大面板切换条 |
+| `mods/routing` | 实时路由与分发右侧面板 |
+| `mods/web` | 网页预览 & Chromium (`herdr-web-browser`) 联动面板（收于顶栏 `⋯` 更多菜单）：本机监听端口探测、前进后退、收藏书签、SPA 自动识别、一键发页面/截图给 Agent |
+| `mods/actions` + `mods/menu-actions` | 工作区快捷动作面板（收于顶栏 `⋯` 更多菜单）、顶栏置顶一键执行按钮与终端右键快捷菜单 |
+| `mods/image-annotate` | **图片预览 & 图上插针批注**（收于顶栏 `⋯` 更多菜单，并支持终端 `Cmd+点击` 图片路径触发）：自动发现最近截图/项目图片、支持拖入图片，点击任意位置插编号红针写意见，`⌘↵` 一键带精确坐标发回 Agent |
+| `mods/tabs-history` | 精简顶栏标签页：支持置顶快捷动作、文件变更数角标、`文件 / 历史 / Routing` 常驻切换与 `⋯` 更多面板下拉 |
 | `mods/open-in-editor` / `mods/better-alerts` | 在外部编辑器打开当前项目 / macOS 系统级 Agent 通知 |
 
 ### 6 套自定义主题（`themes/`）

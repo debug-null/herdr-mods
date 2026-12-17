@@ -36,7 +36,8 @@ function findNode(node, id) {
   return null;
 }
 
-const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const sidebarWidth = () => findNode(layout(), "sidebar")?.size?.px ?? Infinity;
+const narrow = () => sidebarWidth() < 210;
 
 export default class SchedEntry extends View {
   init(_p, cx) {
@@ -212,44 +213,56 @@ export default class SchedEntry extends View {
 
     const leadIcon =
       this.runningCount > 0
-        ? svg(ICON("spinner")).size(14).flex_none().text_color(t.working).spin(900)
-        : svg(ICON("clock")).size(14).flex_none();
+        ? svg(ICON("spinner")).size(12.5).flex_none().text_color(t.working).spin(900)
+        : svg(ICON("clock")).size(12.5).flex_none().text_color(collapsed ? dotColor : active ? t.foreground : t.muted);
 
     return h_flex()
       .size_full()
       .bg(t.chrome)
-      .px(collapsed ? 0 : 8)
-      .pb(4)
+      .pl(collapsed ? 2 : 8)
+      .pr(collapsed ? 1 : 3)
+      .pt(2)
+      .pb(6)
       .items_center()
       .justify_center()
-      .text_size(13)
+      .text_size(12)
       .child(
         h_flex()
           .id("sched-entry")
-          .h(28)
-          .rounded(8)
+          .h(26)
+          .flex_1()
+          .min_w(0)
+          .rounded(7)
+          .border_1()
           .items_center()
           .cursor_pointer()
-          .when(collapsed, (el) => el.relative().w(32).px(0).justify_center().tooltip(tip))
-          .when(!collapsed, (el) => el.flex_1().px(8).gap(9).tooltip(tip))
-          .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
-          .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .when(collapsed, (el) => el.px(0).justify_center().tooltip(tip))
+          .when(!collapsed, (el) => el.px(7).gap(5).tooltip(tip))
+          .when(active, (el) => el.bg(t.selected).border_color(t.accent).text_color(t.foreground).font_medium())
+          .when(!active, (el) =>
+            el
+              .bg(t.surface)
+              .border_color(t.border)
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          )
           .on_click(() => this.open())
           .child(leadIcon)
           .when(!collapsed, (el) =>
             el.children([
-              div().flex_1().truncate().child("Scheduler"),
+              div().flex_1().min_w(0).truncate().child("定时"),
               ...(this.totalCount > 0
                 ? [
                     div()
-                      .px(5)
-                      .h(16)
-                      .rounded(8)
+                      .px(4)
+                      .h(15)
+                      .rounded(7)
                       .flex()
+                      .flex_none()
                       .items_center()
                       .justify_center()
                       .bg(this.errorCount > 0 ? t.raised : t.hover)
-                      .text_size(10.5)
+                      .text_size(10)
                       .font_medium()
                       .text_color(this.errorCount > 0 ? t.blocked : t.muted)
                       .child(`${this.enabledCount}`),
@@ -257,9 +270,6 @@ export default class SchedEntry extends View {
                 : []),
               div().size(6).flex_none().rounded_full().bg(dotColor),
             ])
-          )
-          .when(collapsed, (el) =>
-            el.child(div().size(6).rounded_full().bg(dotColor).absolute().top(5).right(6))
           )
       );
   }

@@ -13,25 +13,34 @@ function findNode(node, id) {
   return null;
 }
 
-const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 210;
 
 export default class MobileRelayEntry extends View {
   init(_p, cx) {
     this.running = false;
+    this.busy = false;
     if (checking()) return;
     this.probe(cx);
     cx.timer.every(5000, (cx) => this.probe(cx));
   }
 
   probe(cx) {
+    if (this.busy) return;
+    this.busy = true;
     cx.spawn(async (cx) => {
+      let next = false;
       try {
         const r = await fetch("http://127.0.0.1:8377/healthz");
-        this.running = r.ok;
+        next = Boolean(r.ok);
       } catch {
-        this.running = false;
+        next = false;
+      } finally {
+        this.busy = false;
       }
-      cx.notify();
+      if (next !== this.running) {
+        this.running = next;
+        cx.notify();
+      }
     });
   }
 
@@ -53,40 +62,51 @@ export default class MobileRelayEntry extends View {
     const active = panes().some((p) => p.mod === "mobile-relay" && p.tab === activeTabId);
     const dotColor = this.running ? t.done : t.dim;
 
-    if (collapsed) {
-      return h_flex()
-        .id("entry")
-        .size_full()
-        .items_center()
-        .justify_center()
-        .hover((s) => s.bg(t.hover))
-        .on_click(() => this.open())
-        .child(div().size(8).rounded_full().bg(dotColor));
-    }
+    const tip = `Mobile Relay · ${this.running ? "运行中" : "已停止"}`;
 
     return h_flex()
-      .id("entry")
       .size_full()
+      .bg(t.chrome)
+      .pl(collapsed ? 1 : 3)
+      .pr(collapsed ? 2 : 8)
+      .pt(2)
+      .pb(6)
       .items_center()
-      .gap(8)
-      .px(12)
-      .when(active, (el) => el.bg(t.raised))
-      .hover((s) => s.bg(t.hover))
-      .on_click(() => this.open())
-      .child(div().size(8).rounded_full().bg(dotColor))
+      .justify_center()
+      .text_size(12)
       .child(
-        div()
+        h_flex()
+          .id("entry")
+          .h(26)
           .flex_1()
-          .truncate()
-          .text_size(13)
-          .text_color(active ? t.foreground : t.muted)
-          .child("Mobile Relay")
-      )
-      .child(
-        div()
-          .text_size(10)
-          .text_color(t.dim)
-          .child(this.running ? "运行中" : "已停止")
+          .min_w(0)
+          .rounded(7)
+          .border_1()
+          .items_center()
+          .cursor_pointer()
+          .tooltip(tip)
+          .when(collapsed, (el) => el.px(0).justify_center())
+          .when(!collapsed, (el) => el.px(7).gap(5))
+          .when(active, (el) => el.bg(t.selected).border_color(t.accent).text_color(t.foreground).font_medium())
+          .when(!active, (el) =>
+            el
+              .bg(t.surface)
+              .border_color(t.border)
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          )
+          .on_click(() => this.open())
+          .child(div().size(6).flex_none().rounded_full().bg(dotColor))
+          .when(!collapsed, (el) =>
+            el.children([
+              div().flex_1().min_w(0).truncate().child("Relay"),
+              div()
+                .flex_none()
+                .text_size(10)
+                .text_color(this.running ? t.done : t.dim)
+                .child(this.running ? "在线" : "离线"),
+            ])
+          )
       );
   }
 }
