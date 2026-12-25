@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""herdr-archive — CLI for Herdr session archiving, restoration, and lifecycle state."""
+
+import argparse
+from datetime import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import db  # noqa: E402
+
+
+def _app_bin() -> str:
+    explicit = os.environ.get("HERDR_APP_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("herdr-app")
+    if found:
+        return found
+    fallback = os.path.expanduser("~/.local/bin/herdr-app")
+    return fallback if os.path.exists(fallback) else "herdr-app"
+
+
+def _bump_ui() -> None:
+    try:
+        subprocess.run(
+            [_app_bin(), "do", "archive.bump"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _proxy_do(cmd: str) -> int:
+    try:
+        p = subprocess.run([_app_bin(), "do", cmd], text=True)
+        return p.returncode
+    except OSError as e:
+        sys.stderr.write(f"herdr-archive: failed to invoke herdr-app: {e}\n")
+        return 1
+
+
+def _fmt_ts(ms: int | None) -> str:
+    if not ms:
+        return "-"
+    return datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        items = db.list_archives(conn, state=args.state)
+    finally:
+        conn.close()
+    if args.json:
+        sys.stdout.write(json.dumps(items, ensure_ascii=False) + "\n")
+        return 0
+    if not items:
+        sys.stdout.write("（无归档记录）\n")
+        return 0
+    for it in items:
+        host = it.get("machine") or "local"
+        terms = it.get("terminals") or []
+        sys.stdout.write(
+            f"{it['id']}  [{it['state']}]  ({it['kind']}@{host})  "
+            f"{it['title']}  · {len(terms)} 终端  · {_fmt_ts(it['archived_at'])}\n"
+        )
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        item = db.get_archive(conn, args.id)
+    finally:
+        conn.close()
+    if not item:
+        sys.stderr.write(f"herdr-archive: 未找到归档 {args.id}\n")
+        return 1
+    if args.json:
+        sys.stdout.write(json.dumps(item, ensure_ascii=False) + "\n")
+        return 0
+    host = item.get("machine") or "local"
+    sys.stdout.write(
+        f"ID:      {item['id']}\n"
+        f"标题:    {item['title']}\n"
+        f"状态:    {item['state']} ({item['kind']} @ {host})\n"
+        f"归档于:  {_fmt_ts(item['archived_at'])}\n"
+        f"终端数:  {len(item.get('terminals') or [])}\n"
+    )
+    for t in item.get("terminals") or []:
+        sys.stdout.write(
+            f"  - [{t['agent'] or 'shell'}|{t['session_confidence']}] "
+            f"sid={t['session_id'] or '-'} cwd={t['cwd'] or '-'}\n"
+        )
+    return 0
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        events = db.list_events(conn, args.id)
+    finally:
+        conn.close()
+    if args.json:
+        sys.stdout.write(json.dumps(events, ensure_ascii=False) + "\n")
+        return 0
+    for ev in events:
+        sys.stdout.write(
+            f"#{ev['id']}  {_fmt_ts(ev['created_at'])}  {ev['action']}  "
+            f"{json.dumps(ev['payload'], ensure_ascii=False)}\n"
+        )
+    return 0
+
+
+def cmd_lifecycle(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        rows = db.list_lifecycle(conn)
+    finally:
+        conn.close()
+    if args.json:
+        sys.stdout.write(json.dumps(rows, ensure_ascii=False) + "\n")
+        return 0
+    for r in rows:
+        sys.stdout.write(
+            f"{r['host']}\t{r['agent']}\t{r['session_id']}\t{r['state']}\t{r['archive_id'] or '-'}\n"
+        )
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        out = {
+            "archives": db.list_archives(conn, state="archived"),
+            "lifecycle": db.list_lifecycle(conn),
+        }
+    finally:
+        conn.close()
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    return 0
+
+
+def cmd_commit(_args: argparse.Namespace) -> int:
+    raw = sys.stdin.read()
+    payload = json.loads(raw)
+    conn = db.open_db()
+    try:
+        rec = db.create_archive(
+            conn,
+            payload["archive"],
+            payload.get("terminals") or [],
+        )
+    finally:
+        conn.close()
+    sys.stdout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.rollback_archive(conn, args.id, args.reason or "")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_restore_start(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.mark_restoring(conn, args.id)
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_restore_addr(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.record_restored_addr(conn, int(args.term_row_id), args.addr)
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_restore_done(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.mark_restored(conn, args.id)
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_restore_fail(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.mark_restore_failed(conn, args.id, args.error or "")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_discard(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.discard_archive(conn, args.id, tombstone=bool(args.tombstone))
+    finally:
+        conn.close()
+    _bump_ui()
+    return 0
+
+
+def cmd_hide(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.set_tombstone(conn, args.host, args.agent, args.session_id, deleted=True)
+    finally:
+        conn.close()
+    _bump_ui()
+    return 0
+
+
+def cmd_unhide(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.set_tombstone(conn, args.host, args.agent, args.session_id, deleted=False)
+    finally:
+        conn.close()
+    _bump_ui()
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    prefix = "archive-force" if args.force else "archive"
+    if args.space:
+        return _proxy_do(f"archive.{prefix}-space-{args.space}")
+    if args.tab:
+        return _proxy_do(f"archive.{prefix}-tab-{args.tab}")
+    if args.pane:
+        return _proxy_do(f"archive.{prefix}-pane-{args.pane}")
+    return _proxy_do(f"archive.{prefix}-tab")
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    return _proxy_do(f"archive.restore-{args.id}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="herdr-archive", description="Herdr 会话归档与生命周期管理 CLI")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp_ls = sub.add_parser("ls", help="列出归档记录")
+    sp_ls.add_argument("--state", choices=("archived", "restoring", "restored", "discarded"))
+    sp_ls.add_argument("--json", action="store_true")
+    sp_ls.set_defaults(func=cmd_ls)
+
+    sp_show = sub.add_parser("show", help="查看单条归档详情")
+    sp_show.add_argument("id")
+    sp_show.add_argument("--json", action="store_true")
+    sp_show.set_defaults(func=cmd_show)
+
+    sp_ev = sub.add_parser("events", help="查看归档审计流水")
+    sp_ev.add_argument("id")
+    sp_ev.add_argument("--json", action="store_true")
+    sp_ev.set_defaults(func=cmd_events)
+
+    sp_lf = sub.add_parser("lifecycle", help="查看会话生命周期与墓碑表")
+    sp_lf.add_argument("--json", action="store_true")
+    sp_lf.set_defaults(func=cmd_lifecycle)
+
+    sp_bd = sub.add_parser("bundle", help="一次性输出 archived 记录与 lifecycle JSON")
+    sp_bd.add_argument("--json", action="store_true")
+    sp_bd.set_defaults(func=cmd_bundle)
+
+    sp_cm = sub.add_parser("commit", help="内部接口：从 stdin 单事务写入归档记录")
+    sp_cm.set_defaults(func=cmd_commit)
+
+    sp_rb = sub.add_parser("rollback", help="内部接口：关闭终端前失败回滚")
+    sp_rb.add_argument("id")
+    sp_rb.add_argument("--reason", default="")
+    sp_rb.set_defaults(func=cmd_rollback)
+
+    sp_rs = sub.add_parser("restore-start", help="内部接口：标记开始恢复")
+    sp_rs.add_argument("id")
+    sp_rs.set_defaults(func=cmd_restore_start)
+
+    sp_ra = sub.add_parser("restore-addr", help="内部接口：记录已恢复终端地址（防双开）")
+    sp_ra.add_argument("term_row_id")
+    sp_ra.add_argument("addr")
+    sp_ra.set_defaults(func=cmd_restore_addr)
+
+    sp_rd = sub.add_parser("restore-done", help="内部接口：标记恢复完成")
+    sp_rd.add_argument("id")
+    sp_rd.set_defaults(func=cmd_restore_done)
+
+    sp_rf = sub.add_parser("restore-fail", help="内部接口：记录恢复失败并保留断点")
+    sp_rf.add_argument("id")
+    sp_rf.add_argument("--error", default="")
+    sp_rf.set_defaults(func=cmd_restore_fail)
+
+    sp_dc = sub.add_parser("discard", help="丢弃归档记录（可选写入 Tombstone 永久隐藏）")
+    sp_dc.add_argument("id")
+    sp_dc.add_argument("--tombstone", action="store_true")
+    sp_dc.set_defaults(func=cmd_discard)
+
+    sp_hd = sub.add_parser("hide", help="将历史会话写入 Tombstone 永久隐藏")
+    sp_hd.add_argument("host")
+    sp_hd.add_argument("agent")
+    sp_hd.add_argument("session_id")
+    sp_hd.set_defaults(func=cmd_hide)
+
+    sp_uh = sub.add_parser("unhide", help="解除历史会话的 Tombstone 隐藏")
+    sp_uh.add_argument("host")
+    sp_uh.add_argument("agent")
+    sp_uh.add_argument("session_id")
+    sp_uh.set_defaults(func=cmd_unhide)
+
+    sp_ar = sub.add_parser("archive", help="归档指定 Space / Tab / Pane（转发至 mods/archive 控制器）")
+    grp = sp_ar.add_mutually_exclusive_group()
+    grp.add_argument("--space")
+    grp.add_argument("--tab")
+    grp.add_argument("--pane")
+    sp_ar.add_argument("--force", action="store_true", help="跳过活跃进程保护弹窗直接归档")
+    sp_ar.set_defaults(func=cmd_archive)
+
+    sp_re = sub.add_parser("restore", help="恢复指定归档（转发至 mods/archive 控制器）")
+    sp_re.add_argument("id")
+    sp_re.set_defaults(func=cmd_restore)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
