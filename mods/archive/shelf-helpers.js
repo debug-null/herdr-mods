@@ -1,5 +1,9 @@
 // Pure formatting and sizing helpers for the left-sidebar T3-style Archive Shelf.
 
+export const SHELF_FIRST = 10;
+export const SHELF_MORE = 25;
+export const BROWSER_PAGE = 50;
+
 export const AGENT_ICONS = {
   claude: { name: "Claude", icon: "icons/claude.svg", tint: false },
   codex: { name: "Codex", icon: "icons/codex.svg", tint: false },
@@ -105,12 +109,29 @@ export function formatShelfRow(rec, nowMs = Date.now()) {
   };
 }
 
-export function computeShelfHeightPx({ open = false, count = 0, collapsedRail = false } = {}) {
+export function sliceShelfRows(items = [], limit = SHELF_FIRST) {
+  const list = Array.isArray(items) ? items : [];
+  const cap = Math.max(1, Number(limit) || SHELF_FIRST);
+  const visible = list.slice(0, cap);
+  return {
+    visible,
+    remaining: Math.max(0, list.length - visible.length),
+    total: list.length,
+  };
+}
+
+export function computeShelfHeightPx({
+  open = false,
+  count = 0,
+  hasMore = false,
+  collapsedRail = false,
+} = {}) {
   const HEADER_H = 34;
   if (collapsedRail || !open) return HEADER_H;
   if (count <= 0) return HEADER_H + 34;
-  // 34px header + 8px vertical pad + 32px per row, capped at 224px (scrolls past ~6 items)
-  return Math.min(224, HEADER_H + 8 + count * 32);
+  const moreH = hasMore ? 28 : 0;
+  // 34px header + 8px vertical pad + 32px per visible row + optional Show More bar, capped at 224px
+  return Math.min(224, HEADER_H + 8 + count * 32 + moreH);
 }
 
 export function filterShelfArchives(archives = [], rawQuery = "") {

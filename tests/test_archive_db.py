@@ -217,6 +217,61 @@ class ArchiveDbTests(unittest.TestCase):
         active = db.list_archives(self.conn, state="archived")
         self.assertEqual([a["id"] for a in active], ["ar_new"])
 
+    def test_rolling_cap_evicts_oldest_beyond_max_keep_and_handles_over_1000_rows(self):
+        # Insert 1005 archives with max_keep=1002 to test BOTH >999 SQLite variable safety AND rolling eviction!
+        for i in range(1005):
+            arch = self._sample_archive(f"ar_{i:04d}")
+            arch["archived_at"] = 1_700_000_000_000 + i * 1000
+            terms = [
+                {
+                    "tab_id": "tb_demo",
+                    "pane_key": "p1",
+                    "cwd": "/repo",
+                    "agent": "opencode",
+                    "session_id": f"ses_{i:04d}",
+                    "session_confidence": "exact",
+                    "resume_cmd": ["opencode", "--session", f"ses_{i:04d}"],
+                    "title": f"Task {i}",
+                }
+            ]
+            db.create_archive(self.conn, arch, terms, max_keep=200)
+
+        # Rolling cap keeps only newest 200 in 'archived' state
+        active = db.list_archives(self.conn, state="archived")
+        self.assertEqual(len(active), 200)
+        self.assertEqual(active[0]["id"], "ar_1004")
+        self.assertEqual(active[-1]["id"], "ar_0805")
+
+        # Listing ALL 1005 rows without state filter must NOT crash with SQLite "too many SQL variables" (>999)
+        all_rows = db.list_archives(self.conn)
+        self.assertEqual(len(all_rows), 1005)
+
+    def test_prune_archives_older_than_days_and_clear_all(self):
+        now = db.now_ms()
+        old_arch = self._sample_archive("ar_old40d")
+        old_arch["archived_at"] = now - 40 * 86400 * 1000
+        recent_arch = self._sample_archive("ar_recent2d")
+        recent_arch["archived_at"] = now - 2 * 86400 * 1000
+
+        t_old = self._sample_terminals()
+        t_old[0]["session_id"] = "ses_old"
+        t_new = self._sample_terminals()
+        t_new[0]["session_id"] = "ses_new"
+
+        db.create_archive(self.conn, old_arch, t_old)
+        db.create_archive(self.conn, recent_arch, t_new)
+
+        removed_30d = db.prune_archives(self.conn, older_than_days=30)
+        self.assertEqual(removed_30d, 1)
+        self.assertEqual(
+            [a["id"] for a in db.list_archives(self.conn, state="archived")],
+            ["ar_recent2d"],
+        )
+
+        removed_all = db.prune_archives(self.conn, older_than_days=None)
+        self.assertEqual(removed_all, 1)
+        self.assertEqual(db.list_archives(self.conn, state="archived"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

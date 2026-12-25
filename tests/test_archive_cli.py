@@ -179,6 +179,14 @@ class ArchiveCliTests(unittest.TestCase):
         # Ensure proxy calls did NOT touch or create SQLite records bypassing controller
         self.assertFalse(os.path.exists(self.db_path))
 
+    def test_clear_subcommand_prunes_and_bumps_ui(self):
+        self._commit_sample("ar_c1")
+        r = self._run(["clear", "--json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["cleared"], 1)
+        after = json.loads(self._run(["ls", "--state", "archived", "--json"]).stdout)
+        self.assertEqual(after, [])
+
 
 if __name__ == "__main__":
     unittest.main()

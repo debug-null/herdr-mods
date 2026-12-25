@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  BROWSER_PAGE,
+  SHELF_FIRST,
+  SHELF_MORE,
   cleanDisplayTitle,
   computeShelfHeightPx,
   filterShelfArchives,
   formatAgeShort,
   formatShelfRow,
+  sliceShelfRows,
 } from "../mods/archive/shelf-helpers.js";
 
 const NOW = 1_798_195_000_000;
@@ -114,3 +118,24 @@ test("formatAgeShort formats compact T3 durations", () => {
   assert.equal(formatAgeShort(NOW - 3 * 3600_000, NOW), "3h");
   assert.equal(formatAgeShort(NOW - 4 * 86400_000, NOW), "4d");
 });
+
+test("sliceShelfRows caps initial render at 10 and grows by 25", () => {
+  assert.equal(SHELF_FIRST, 10);
+  assert.equal(SHELF_MORE, 25);
+  assert.equal(BROWSER_PAGE, 50);
+
+  const items = Array.from({ length: 42 }, (_, i) => ({ id: `ar_${i}` }));
+  const page1 = sliceShelfRows(items, SHELF_FIRST);
+  assert.equal(page1.visible.length, 10);
+  assert.equal(page1.remaining, 32);
+  assert.equal(page1.total, 42);
+
+  const page2 = sliceShelfRows(items, SHELF_FIRST + SHELF_MORE);
+  assert.equal(page2.visible.length, 35);
+  assert.equal(page2.remaining, 7);
+
+  const page3 = sliceShelfRows(items, SHELF_FIRST + SHELF_MORE * 2);
+  assert.equal(page3.visible.length, 42);
+  assert.equal(page3.remaining, 0);
+});
+

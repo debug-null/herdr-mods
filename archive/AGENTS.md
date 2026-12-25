@@ -19,8 +19,9 @@ herdr-archive archive --space <space_id> [--force]
 herdr-archive archive --pane <pane_id> [--force]
 herdr-archive restore <archive_id>
 
-# 丢弃归档记录 / Tombstone 隐藏与恢复显示（不删除磁盘原始 transcript）
+# 丢弃归档记录 / 批量清理 / Tombstone 隐藏与恢复显示（均不删除磁盘原始 transcript）
 herdr-archive discard <archive_id> [--tombstone]
+herdr-archive clear [--older-than-days 30] [--json]
 herdr-archive hide <host> <agent> <session_id>
 herdr-archive unhide <host> <agent> <session_id>
 ```

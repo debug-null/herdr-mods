@@ -35,9 +35,13 @@ import {
 } from "./controller.js";
 import {
   AGENT_ICONS,
+  BROWSER_PAGE,
+  SHELF_FIRST,
+  SHELF_MORE,
   computeShelfHeightPx,
   filterShelfArchives,
   formatShelfRow,
+  sliceShelfRows,
 } from "./shelf-helpers.js";
 
 const CLI_PATH = () => `${appHome()}/archive/archive`;
@@ -200,12 +204,16 @@ export default class ArchiveView extends View {
       this.archives = [];
       this.query = "";
       this.selectedIdx = 0;
+      this.browserLimit = BROWSER_PAGE;
+      this.confirmClearKind = null; // "30d" | "all" | null
       this.hotId = null;
       this.restoringId = null;
       this.searchInput = InputState.new({ placeholder: "搜索已归档会话、项目、机器…" });
       this.searchInput.on("change", (_e, cx) => {
         this.query = this.searchInput.value();
         this.selectedIdx = 0;
+        this.browserLimit = BROWSER_PAGE;
+        this.confirmClearKind = null;
         cx.notify();
       });
       if (!checking()) {
@@ -220,6 +228,7 @@ export default class ArchiveView extends View {
       this.hotId = null;
       this.overHeader = false;
       this.restoringId = null;
+      this.shelfLimit = SHELF_FIRST;
       this._seenVer = -1;
       this._lastAppliedPx = -1;
       this._prevCount = 0;
@@ -320,11 +329,12 @@ export default class ArchiveView extends View {
     const node = findLayoutNode(layout(), SHELF_BLOCK_ID);
     if (!node) return;
     const collapsedRail = isSidebarNarrow();
-    // When empty, keep compact 34px bar so Spaces/Agents keep full sidebar height
     const effectiveOpen = this.shelfOpen && this.archives.length > 0;
+    const sliced = sliceShelfRows(this.archives, this.shelfLimit);
     const wantPx = computeShelfHeightPx({
       open: effectiveOpen,
-      count: this.archives.length,
+      count: sliced.visible.length,
+      hasMore: sliced.remaining > 0,
       collapsedRail,
     });
     if (this._lastAppliedPx !== wantPx && node.size?.px !== wantPx) {
@@ -335,12 +345,43 @@ export default class ArchiveView extends View {
 
   toggleShelf(cx) {
     this.shelfOpen = !this.shelfOpen;
+    if (!this.shelfOpen) this.shelfLimit = SHELF_FIRST;
     try {
       localStorage.setItem("archive.shelf.open", String(this.shelfOpen));
     } catch {}
     this._lastAppliedPx = -1;
     this.syncShelfHeight();
     cx.notify();
+  }
+
+  clearArchivesFromBrowser(kind, cx) {
+    if (this.confirmClearKind !== kind) {
+      this.confirmClearKind = kind;
+      cx.notify();
+      cx.timer.after(3500, (cx) => {
+        if (this.confirmClearKind === kind) {
+          this.confirmClearKind = null;
+          cx.notify();
+        }
+      });
+      return;
+    }
+    this.confirmClearKind = null;
+    const subargs =
+      kind === "30d" ? ["clear", "--older-than-days", "30", "--json"] : ["clear", "--json"];
+    cx.spawn(async (cx) => {
+      const res = await runArchiveCli(subargs).catch(() => null);
+      setShared(VERSION_KEY, Date.now());
+      this.loadShelfData(cx);
+      if (res && typeof res.cleared === "number") {
+        notify({
+          title: "已清理归档列表",
+          body: `已移除 ${res.cleared} 条记录（原始聊天文件保留在磁盘）`,
+          level: "info",
+          timeout: 3000,
+        });
+      }
+    });
   }
 
   triggerRestoreFromUi(archiveId, cx) {
@@ -716,8 +757,10 @@ export default class ArchiveView extends View {
               .text_color(this.overHeader ? t.foreground : t.dim),
           ),
       )
-      .when(this.shelfOpen && count > 0, (el) =>
-        el.child(
+      .when(this.shelfOpen && count > 0, (el) => {
+        const sliced = sliceShelfRows(this.archives, this.shelfLimit);
+        const stepCount = Math.min(SHELF_MORE, sliced.remaining);
+        return el.child(
           v_flex()
             .id("archive-shelf-list")
             .flex_1()
@@ -726,15 +769,42 @@ export default class ArchiveView extends View {
             .pb(4)
             .gap(1)
             .overflow_y_scrollbar()
-            .children(this.archives.map((rec) => this.renderShelfRow(rec, t))),
-        ),
-      );
+            .children(sliced.visible.map((rec) => this.renderShelfRow(rec, t)))
+            .when(sliced.remaining > 0, (e2) =>
+              e2.child(
+                h_flex()
+                  .id("archive-shelf-more")
+                  .h(26)
+                  .px(8)
+                  .mt(2)
+                  .flex_none()
+                  .items_center()
+                  .justify_between()
+                  .rounded(6)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    this.shelfLimit += SHELF_MORE;
+                    this._lastAppliedPx = -1;
+                    this.syncShelfHeight();
+                    cx.notify();
+                  })
+                  .child(`显示更多 (+${stepCount})`)
+                  .child(`还有 ${sliced.remaining} 条`),
+              ),
+            ),
+        );
+      });
   }
 
   renderBrowser() {
     const t = theme();
     const filtered = filterShelfArchives(this.archives, this.query);
-    const clampedIdx = Math.min(Math.max(0, this.selectedIdx), Math.max(0, filtered.length - 1));
+    const page = sliceShelfRows(filtered, this.browserLimit || BROWSER_PAGE);
+    const shownList = page.visible;
+    const clampedIdx = Math.min(Math.max(0, this.selectedIdx), Math.max(0, shownList.length - 1));
 
     return v_flex()
       .id("archive-browser")
@@ -750,11 +820,15 @@ export default class ArchiveView extends View {
           const ov = props()?.overlay;
           if (ov) closeOverlay(ov);
         } else if (e.key === "down" && filtered.length) {
-          this.selectedIdx = (clampedIdx + 1) % filtered.length;
+          const nextIdx = (clampedIdx + 1) % filtered.length;
+          if (nextIdx >= this.browserLimit) this.browserLimit += BROWSER_PAGE;
+          this.selectedIdx = nextIdx;
         } else if (e.key === "up" && filtered.length) {
-          this.selectedIdx = (clampedIdx - 1 + filtered.length) % filtered.length;
-        } else if (e.key === "enter" && filtered[clampedIdx]) {
-          this.triggerRestoreFromUi(filtered[clampedIdx].id, cx);
+          const prevIdx = (clampedIdx - 1 + filtered.length) % filtered.length;
+          if (prevIdx >= this.browserLimit) this.browserLimit = filtered.length;
+          this.selectedIdx = prevIdx;
+        } else if (e.key === "enter" && shownList[clampedIdx]) {
+          this.triggerRestoreFromUi(shownList[clampedIdx].id, cx);
         } else {
           return;
         }
@@ -787,7 +861,7 @@ export default class ArchiveView extends View {
               .bg(t.surface)
               .text_size(10.5)
               .text_color(t.dim)
-              .child(`${filtered.length} 条`),
+              .child(`${filtered.length} / 200 条上限`),
           ),
       )
       .child(
@@ -801,7 +875,7 @@ export default class ArchiveView extends View {
             v_flex()
               .p(8)
               .gap(2)
-              .when(!filtered.length, (el) =>
+              .when(!shownList.length, (el) =>
                 el.child(
                   div()
                     .p(16)
@@ -810,7 +884,7 @@ export default class ArchiveView extends View {
                 ),
               )
               .children(
-                filtered.map((rec, idx) => {
+                shownList.map((rec, idx) => {
                   const row = formatShelfRow(rec);
                   const selected = idx === clampedIdx;
                   return h_flex()
@@ -892,12 +966,35 @@ export default class ArchiveView extends View {
                         .child(svg("mods/workspace-chrome/x.svg").size(12)),
                     );
                 }),
+              )
+              .when(page.remaining > 0, (el) =>
+                el.child(
+                  h_flex()
+                    .id("ab-load-more")
+                    .mt(4)
+                    .h(30)
+                    .px(12)
+                    .items_center()
+                    .justify_center()
+                    .rounded(7)
+                    .border_1()
+                    .border_color(t.border)
+                    .cursor_pointer()
+                    .text_size(11.5)
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => {
+                      this.browserLimit += BROWSER_PAGE;
+                      cx.notify();
+                    })
+                    .child(`加载更多 · 已显示 ${shownList.length}/${filtered.length}`),
+                ),
               ),
           ),
       )
       .child(
         h_flex()
-          .h(30)
+          .h(32)
           .px(14)
           .items_center()
           .justify_between()
@@ -905,8 +1002,40 @@ export default class ArchiveView extends View {
           .border_color(t.border)
           .text_size(11)
           .text_color(t.dim)
-          .child("↑↓ 选择 · Enter 恢复会话 · Esc 关闭")
-          .child("关闭聊过天的标签页会自动归档至此"),
+          .child("↑↓ 选择 · Enter 恢复会话 · 自动保留最近 200 条")
+          .when(this.archives.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  div()
+                    .id("ab-clear-30d")
+                    .px(7)
+                    .py(2)
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_color(this.confirmClearKind === "30d" ? t.blocked : t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.clearArchivesFromBrowser("30d", cx))
+                    .child(
+                      this.confirmClearKind === "30d" ? "再点确认清理30天前" : "清理30天前",
+                    ),
+                )
+                .child(
+                  div()
+                    .id("ab-clear-all")
+                    .px(7)
+                    .py(2)
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_color(this.confirmClearKind === "all" ? t.blocked : t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.clearArchivesFromBrowser("all", cx))
+                    .child(this.confirmClearKind === "all" ? "再点确认清空全部" : "清空全部"),
+                ),
+            ),
+          ),
       );
   }
 

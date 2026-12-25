@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 SCHEMA_VERSION = "1"
+DEFAULT_MAX_ARCHIVED = 200
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -213,28 +214,49 @@ def list_archives(
             "SELECT * FROM archives WHERE state = ? ORDER BY archived_at DESC, id DESC",
             (state,),
         ).fetchall()
+        if not rows:
+            return []
+        trows = conn.execute(
+            """
+            SELECT t.*
+              FROM archive_terminals t
+              JOIN archives a ON a.id = t.archive_id
+             WHERE a.state = ?
+             ORDER BY t.tab_order ASC, t.id ASC
+            """,
+            (state,),
+        ).fetchall()
     else:
         rows = conn.execute(
             "SELECT * FROM archives ORDER BY archived_at DESC, id DESC"
         ).fetchall()
-    if not rows:
-        return []
-    ids = [r["id"] for r in rows]
-    placeholders = ",".join("?" for _ in ids)
-    trows = conn.execute(
-        f"SELECT * FROM archive_terminals WHERE archive_id IN ({placeholders}) ORDER BY tab_order ASC, id ASC",
-        ids,
-    ).fetchall()
-    by_aid: dict[str, list[dict[str, Any]]] = {aid: [] for aid in ids}
+        if not rows:
+            return []
+        trows = conn.execute(
+            "SELECT * FROM archive_terminals ORDER BY tab_order ASC, id ASC"
+        ).fetchall()
+
+    by_aid: dict[str, list[dict[str, Any]]] = {r["id"]: [] for r in rows}
     for tr in trows:
-        by_aid[tr["archive_id"]].append(_hydrate_terminal(tr))
+        aid = tr["archive_id"]
+        if aid in by_aid:
+            by_aid[aid].append(_hydrate_terminal(tr))
     return [_hydrate_archive(r, by_aid[r["id"]]) for r in rows]
+
+
+def _default_max_keep() -> int:
+    raw = os.environ.get("HERDR_ARCHIVE_CAP")
+    if raw and raw.strip().isdigit():
+        return max(1, int(raw.strip()))
+    return DEFAULT_MAX_ARCHIVED
 
 
 def create_archive(
     conn: sqlite3.Connection,
     archive: dict[str, Any],
     terminals: list[dict[str, Any]],
+    *,
+    max_keep: int | None = None,
 ) -> dict[str, Any]:
     ts = int(archive.get("archived_at") or now_ms())
     aid = archive.get("id") or f"ar{secrets.token_hex(6)}"
@@ -378,6 +400,35 @@ def create_archive(
             ),
         )
 
+        # Rolling capacity eviction: keep at most `cap` items in 'archived' state
+        cap = max_keep if max_keep is not None else _default_max_keep()
+        if cap > 0:
+            overflow_rows = conn.execute(
+                """
+                SELECT id FROM archives
+                 WHERE state = 'archived'
+                 ORDER BY archived_at DESC, id DESC
+                 LIMIT -1 OFFSET ?
+                """,
+                (cap,),
+            ).fetchall()
+            for ov in overflow_rows:
+                ov_id = ov["id"]
+                conn.execute(
+                    "UPDATE archives SET state = 'discarded', discarded_at = ? WHERE id = ?",
+                    (ts, ov_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE session_lifecycle
+                       SET state = 'closed',
+                           archive_id = NULL,
+                           updated_at = ?
+                     WHERE archive_id = ? AND state = 'archived'
+                    """,
+                    (ts, ov_id),
+                )
+
     rec = get_archive(conn, aid)
     assert rec is not None
     return rec
@@ -500,6 +551,40 @@ def discard_archive(
                 ts,
             ),
         )
+
+
+def prune_archives(
+    conn: sqlite3.Connection, older_than_days: int | None = None
+) -> int:
+    ts = now_ms()
+    with conn:
+        if older_than_days is not None and older_than_days > 0:
+            cutoff = ts - int(older_than_days) * 86400 * 1000
+            rows = conn.execute(
+                "SELECT id FROM archives WHERE state = 'archived' AND archived_at < ?",
+                (cutoff,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id FROM archives WHERE state = 'archived'"
+            ).fetchall()
+        for r in rows:
+            aid = r["id"]
+            conn.execute(
+                "UPDATE archives SET state = 'discarded', discarded_at = ? WHERE id = ?",
+                (ts, aid),
+            )
+            conn.execute(
+                """
+                UPDATE session_lifecycle
+                   SET state = 'closed',
+                       archive_id = NULL,
+                       updated_at = ?
+                 WHERE archive_id = ? AND state = 'archived'
+                """,
+                (ts, aid),
+            )
+    return len(rows)
 
 
 def set_tombstone(

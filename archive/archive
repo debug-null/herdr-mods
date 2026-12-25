@@ -223,6 +223,20 @@ def cmd_discard(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_clear(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        cleared = db.prune_archives(conn, older_than_days=args.older_than_days)
+    finally:
+        conn.close()
+    _bump_ui()
+    if args.json:
+        sys.stdout.write(json.dumps({"cleared": cleared}, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(f"已清理 {cleared} 条归档记录\n")
+    return 0
+
+
 def cmd_hide(args: argparse.Namespace) -> int:
     conn = db.open_db()
     try:
@@ -315,6 +329,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dc.add_argument("id")
     sp_dc.add_argument("--tombstone", action="store_true")
     sp_dc.set_defaults(func=cmd_discard)
+
+    sp_cl = sub.add_parser("clear", help="批量清理旧归档或清空全部归档列表（不删除磁盘原聊天文件）")
+    sp_cl.add_argument("--older-than-days", type=int, default=None)
+    sp_cl.add_argument("--json", action="store_true")
+    sp_cl.set_defaults(func=cmd_clear)
 
     sp_hd = sub.add_parser("hide", help="将历史会话写入 Tombstone 永久隐藏")
     sp_hd.add_argument("host")
