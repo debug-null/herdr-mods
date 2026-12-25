@@ -603,4 +603,158 @@ test("buildRemoteSyncCommands supports both Linux and macOS sha256 and base64 fl
   assert.match(cmds.writeCmd, /base64 -d/);
 });
 
+test("smartClose skips DB archive for plain empty shell tab, but auto-archives agent tab", async () => {
+  const h = makeHarness();
+
+  // tb2 only has t3 (plain zsh shell, never ran an agent) -> closes directly without archiving
+  h.state.hcDetails.t3 = {
+    address: "t3",
+    cwd: "/repo",
+    foreground: { argv: ["/bin/zsh", "-l"], cwd: "/repo", name: "zsh", pid: 103 },
+    status: null,
+    title: "zsh",
+  };
+  const emptyRes = await h.ctrl.smartClose("tab", "tb2");
+  assert.equal(emptyRes.archived, false);
+  assert.equal(h.state.archivesDb.size, 0, "plain shell close must not pollute archives DB");
+  assert.equal(
+    h.runCalls.some((c) => c.name === "tab.close" && c.args.id === "tb2"),
+    true,
+  );
+
+  // tb1 has t1 (opencode ses_1) -> smartClose automatically archives it before closing
+  const agentRes = await h.ctrl.smartClose("tab", "tb1");
+  assert.equal(agentRes.archived, true);
+  assert.equal(h.state.archivesDb.size, 1);
+  const saved = [...h.state.archivesDb.values()][0];
+  assert.equal(saved.terminals[0].session_id, "ses_1");
+});
+
+test("smartClose preserves sticky agent session after user /exits agent back to zsh", async () => {
+  const h = makeHarness();
+  h.state.hcDetails.t3 = {
+    address: "t3",
+    cwd: "/repo",
+    foreground: { argv: ["/bin/zsh", "-l"], cwd: "/repo", name: "zsh", pid: 103 },
+    status: null,
+    title: "zsh",
+  };
+
+  // 1. While agent is running in t1, syncLiveCache records sticky snapshot
+  await h.ctrl.syncLiveCache();
+
+  // 2. User types /exit in opencode -> t1 foreground returns to plain zsh!
+  h.state.hcDetails.t1 = {
+    address: "t1",
+    cwd: "/repo",
+    foreground: { argv: ["/bin/zsh", "-l"], cwd: "/repo", name: "zsh", pid: 101 },
+    status: null,
+    title: "zsh",
+  };
+  h.state.resolvedByAddr.t1 = {
+    address: "t1",
+    agent: "shell",
+    session_id: null,
+    session_confidence: "none",
+    cwd: "/repo",
+    argv: ["/bin/zsh", "-l"],
+    resume_cmd: null,
+    title: "zsh",
+    needs_confirm: false,
+    confirm_reason: null,
+  };
+
+  // 3. User presses Cmd+W on tb1 -> sticky agent session is recovered and auto-archived!
+  const res = await h.ctrl.smartClose("tab", "tb1");
+  assert.equal(res.archived, true);
+  const saved = [...h.state.archivesDb.values()][0];
+  const t1Saved = saved.terminals.find((t) => t.pane_key === "p1");
+  assert.equal(t1Saved.agent, "opencode");
+  assert.equal(t1Saved.session_id, "ses_1");
+  assert.deepEqual(t1Saved.resume_cmd, ["opencode", "--session", "ses_1"]);
+});
+
+test("syncLiveCache passively auto-archives tracked agent terminal closed externally (Ctrl+D / pane X)", async () => {
+  const h = makeHarness();
+  h.state.hcDetails.t3 = {
+    address: "t3",
+    cwd: "/repo",
+    foreground: { argv: ["/bin/zsh", "-l"], cwd: "/repo", name: "zsh", pid: 103 },
+    status: null,
+    title: "zsh",
+  };
+
+  // 1. Track live terminals (t1 has opencode ses_1)
+  await h.ctrl.syncLiveCache();
+  assert.equal(h.state.archivesDb.size, 0);
+
+  // 2. External close (e.g. user clicked shipped Pane Header X or typed Ctrl+D, bypassing smartClose)
+  h.state.terminals.find((t) => t.address === "t1").state = "finished";
+  h.state.panes = h.state.panes.filter((p) => p.terminal !== "t1");
+
+  // 3. Next syncLiveCache reaps the exited agent pane into SQLite automatically
+  await h.ctrl.syncLiveCache();
+  assert.equal(h.state.archivesDb.size, 1);
+  const reaped = [...h.state.archivesDb.values()][0];
+  assert.equal(reaped.terminals[0].agent, "opencode");
+  assert.equal(reaped.terminals[0].session_id, "ses_1");
+});
+
+test("smartClose plain-closes 0-turn agent screen with no session_id yet (no blank-session junk)", async () => {
+  const h = makeHarness();
+  h.state.hcDetails.t3 = {
+    address: "t3",
+    cwd: "/repo",
+    foreground: { argv: ["opencode"], cwd: "/repo", name: "opencode", pid: 109 },
+    status: { app: "opencode", state: "idle" },
+    title: "OpenCode",
+  };
+  h.state.resolvedByAddr.t3 = {
+    address: "t3",
+    agent: "opencode",
+    session_id: null,
+    session_confidence: "none",
+    cwd: "/repo",
+    argv: ["opencode"],
+    resume_cmd: ["opencode"],
+    title: "OpenCode",
+    needs_confirm: false,
+    confirm_reason: null,
+  };
+
+  const res = await h.ctrl.smartClose("tab", "tb2");
+  assert.equal(res.archived, false);
+  assert.equal(h.state.archivesDb.size, 0);
+});
+
+test("smartClose recovers sticky session_id when idle agent clears hc records", async () => {
+  const h = makeHarness();
+  // 1. Agent was observed while working (records had ses_1)
+  await h.ctrl.syncLiveCache();
+
+  // 2. Agent goes idle and clears records -> resolveTerminals now returns agent=opencode, session_id=null
+  h.state.resolvedByAddr.t1 = {
+    address: "t1",
+    agent: "opencode",
+    session_id: null,
+    session_confidence: "none",
+    cwd: "/repo",
+    argv: ["opencode"],
+    resume_cmd: ["opencode"],
+    title: "OC | Task finished",
+    needs_confirm: false,
+    confirm_reason: null,
+  };
+
+  // 3. User presses Cmd+W -> sticky session_id ses_1 is preserved!
+  const res = await h.ctrl.smartClose("tab", "tb1");
+  assert.equal(res.archived, true);
+  const saved = [...h.state.archivesDb.values()][0];
+  assert.equal(saved.terminals[0].session_id, "ses_1");
+  assert.deepEqual(saved.terminals[0].resume_cmd, ["opencode", "--session", "ses_1"]);
+});
+
+
+
+
 

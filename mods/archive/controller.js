@@ -1,9 +1,10 @@
 // Archive controller core logic (pure JS, dependency-injected so `node --test`
-// can verify locking, rollback, idempotent restore, and pane/tab/space semantics).
+// can verify locking, rollback, idempotent restore, sticky sessions, smart-close, and passive auto-archive).
 
 export const LOCK_KEY = "archive.lock";
 export const VERSION_KEY = "archive.version";
 export const LIVE_KEY = "archive.live";
+export const STICKY_KEY = "archive.sticky";
 export const SCRIPT_SYNC_KEY = "archive.resolve.script";
 export const LOCK_TTL_MS = 60_000;
 
@@ -45,6 +46,10 @@ export function buildRemoteSyncCommands(remoteFileExpr, b64Payload) {
   };
 }
 
+function isCodingAgent(agent) {
+  return Boolean(agent && agent !== "shell" && agent !== "other");
+}
+
 export function createController(deps) {
   const now = () => (deps.now ? deps.now() : Date.now());
   const sleep = (ms) => (deps.sleep ? deps.sleep(ms) : new Promise((r) => setTimeout(r, ms)));
@@ -54,7 +59,59 @@ export function createController(deps) {
   let chain = Promise.resolve();
   const waiting = new Set();
   const liveMemo = new Map(); // addr -> { sig, entry }
+  const stickyByAddr = new Map(); // addr -> sticky resolved agent info
+  const watchedPanes = new Map(); // addr -> last live topology metadata
+  const handledCloseAddrs = new Map(); // addr -> timestamp (prevents passive double-archive)
   let lastLiveJson = "";
+
+  // Seed sticky map from shared("archive.sticky") if present
+  const persistedSticky = deps.shared(STICKY_KEY);
+  if (persistedSticky && typeof persistedSticky === "object" && !Array.isArray(persistedSticky)) {
+    for (const [addr, val] of Object.entries(persistedSticky)) {
+      if (val && typeof val === "object") stickyByAddr.set(addr, val);
+    }
+  }
+
+  function persistSticky() {
+    const entries = [...stickyByAddr.entries()];
+    if (entries.length > 200) {
+      entries.sort((a, b) => (b[1].seen_at || 0) - (a[1].seen_at || 0));
+      stickyByAddr.clear();
+      for (const [k, v] of entries.slice(0, 200)) stickyByAddr.set(k, v);
+    }
+    const obj = {};
+    for (const [k, v] of stickyByAddr.entries()) obj[k] = v;
+    deps.setShared(STICKY_KEY, obj);
+  }
+
+  function recordSticky(addr, res) {
+    if (!addr || !res || !isCodingAgent(res.agent) || !res.session_id) return false;
+    const prev = stickyByAddr.get(addr);
+    const next = {
+      agent: res.agent,
+      session_id: res.session_id,
+      session_confidence: res.session_confidence || "exact",
+      resume_cmd: res.resume_cmd || prev?.resume_cmd || null,
+      transcript_path: res.transcript_path || prev?.transcript_path || null,
+      cwd: res.cwd || prev?.cwd || null,
+      argv: res.argv || prev?.argv || null,
+      title: res.title || prev?.title || "",
+      seen_at: now(),
+    };
+    const changed = JSON.stringify(prev || null) !== JSON.stringify(next);
+    stickyByAddr.set(addr, next);
+    return changed;
+  }
+
+  function markHandledAddrs(addrs) {
+    const ts = now();
+    for (const a of addrs || []) {
+      if (a) handledCloseAddrs.set(a, ts);
+    }
+    for (const [k, t] of [...handledCloseAddrs.entries()]) {
+      if (ts - t > 120_000) handledCloseAddrs.delete(k);
+    }
+  }
 
   function liveLock() {
     const held = deps.shared(LOCK_KEY);
@@ -102,7 +159,6 @@ export function createController(deps) {
         releaseLock();
       }
     });
-    // Keep internal queue alive even after rejections
     chain = next.catch(() => {});
     return next;
   }
@@ -186,13 +242,7 @@ export function createController(deps) {
         targetId: pane.pane,
         space: ti.space,
         machine: ti.space.machine ?? null,
-        tabs: [
-          {
-            tab: ti.tab,
-            order: ti.order,
-            panes: [pane],
-          },
-        ],
+        tabs: [{ tab: ti.tab, order: ti.order, panes: [pane] }],
       };
     }
 
@@ -208,13 +258,7 @@ export function createController(deps) {
         targetId: ti.tab.id,
         space: ti.space,
         machine: ti.space.machine ?? null,
-        tabs: [
-          {
-            tab: ti.tab,
-            order: ti.order,
-            panes: tabPanes,
-          },
-        ],
+        tabs: [{ tab: ti.tab, order: ti.order, panes: tabPanes }],
       };
     }
 
@@ -236,6 +280,34 @@ export function createController(deps) {
     }
 
     throw new Error(`未知归档类型: ${kind}`);
+  }
+
+  function mergeWithSticky(addr, rawRes) {
+    const res = rawRes || {};
+    if (isCodingAgent(res.agent) && res.session_id) {
+      if (recordSticky(addr, res)) persistSticky();
+      return res;
+    }
+    const sticky = stickyByAddr.get(addr);
+    if (sticky && isCodingAgent(sticky.agent) && sticky.session_id) {
+      if (!res.agent || res.agent === "shell" || res.agent === sticky.agent) {
+        return {
+          ...res,
+          agent: sticky.agent,
+          session_id: sticky.session_id,
+          session_confidence: sticky.session_confidence || "exact",
+          resume_cmd: sticky.resume_cmd,
+          transcript_path: sticky.transcript_path,
+          cwd: res.cwd || sticky.cwd || null,
+          argv: sticky.argv || res.argv || null,
+          title:
+            res.title && res.title.toLowerCase() !== sticky.agent && res.title !== "zsh"
+              ? res.title
+              : sticky.title || res.title || "",
+        };
+      }
+    }
+    return res;
   }
 
   async function inspectTopology(topo) {
@@ -270,7 +342,8 @@ export function createController(deps) {
 
     for (let i = 0; i < flatPanes.length; i++) {
       const { tbEntry, pane } = flatPanes[i];
-      const res = resolvedList[i] || {};
+      const rawRes = resolvedList[i] || {};
+      const res = mergeWithSticky(pane.terminal, rawRes);
       const item = {
         address: pane.terminal,
         tab_id: localId(tbEntry.tab.id),
@@ -288,12 +361,12 @@ export function createController(deps) {
         title: res.title || pane.title || "",
       };
       terminals.push(item);
-      if (res.needs_confirm) {
+      if (rawRes.needs_confirm) {
         warnings.push({
           address: pane.terminal,
           agent: item.agent,
           title: item.title,
-          reason: res.confirm_reason || "存在活跃任务",
+          reason: rawRes.confirm_reason || "存在活跃任务",
         });
       }
     }
@@ -331,6 +404,8 @@ export function createController(deps) {
       },
     };
 
+    const hasAgentSession = terminals.some((t) => Boolean(t.session_id));
+
     return {
       kind: topo.kind,
       targetId: topo.targetId,
@@ -339,6 +414,7 @@ export function createController(deps) {
       archive,
       terminals,
       warnings,
+      hasAgentSession,
       addrs: terminals.map((t) => t.address),
     };
   }
@@ -346,6 +422,16 @@ export function createController(deps) {
   async function planArchive(kind, targetId) {
     const topo = resolveTargetTopology(kind, targetId);
     return inspectTopology(topo);
+  }
+
+  function dispatchCloseCommand(kind, targetId) {
+    if (kind === "space") {
+      deps.run("space.close", { id: targetId, confirmed: true });
+    } else if (kind === "tab") {
+      deps.run("tab.close", { id: targetId, confirmed: true });
+    } else if (kind === "pane") {
+      deps.run("pane.close", { pane: targetId });
+    }
   }
 
   async function commitLocked(kind, targetId, freshPlan = null) {
@@ -362,17 +448,12 @@ export function createController(deps) {
       archive: snap.archive,
       terminals: snap.terminals,
     });
+    markHandledAddrs(snap.addrs);
 
     let closeSent = false;
     try {
       closeSent = true;
-      if (snap.kind === "space") {
-        deps.run("space.close", { id: snap.targetId, confirmed: true });
-      } else if (snap.kind === "tab") {
-        deps.run("tab.close", { id: snap.targetId, confirmed: true });
-      } else if (snap.kind === "pane") {
-        deps.run("pane.close", { pane: snap.targetId });
-      }
+      dispatchCloseCommand(snap.kind, snap.targetId);
       await until(
         () => snap.addrs.every((a) => termOf(a)?.state !== "live"),
         "terminals exiting",
@@ -387,14 +468,21 @@ export function createController(deps) {
       throw err;
     }
 
+    for (const a of snap.addrs) {
+      watchedPanes.delete(a);
+      stickyByAddr.delete(a);
+    }
+    persistSticky();
     deps.setShared(VERSION_KEY, now());
     const exactCount = snap.terminals.filter(
       (t) => t.session_id && t.session_confidence !== "none",
     ).length;
     return {
+      archived: true,
       needsConfirm: false,
       archive: committed,
-      summary: `${committed.title}：已关闭 ${snap.addrs.length} 个终端` +
+      summary:
+        `${committed.title}：已关闭 ${snap.addrs.length} 个终端` +
         (exactCount ? `，保留 ${exactCount} 个会话` : ""),
     };
   }
@@ -403,8 +491,42 @@ export function createController(deps) {
     const plan = await planArchive(kind, targetId);
     if (!force && plan.warnings.length > 0) {
       if (onConfirmNeeded) onConfirmNeeded(plan);
-      return { needsConfirm: true, plan };
+      return { archived: false, needsConfirm: true, plan };
     }
+    return enqueue(`archive:${plan.kind}:${plan.targetId}`, () =>
+      commitLocked(plan.kind, plan.targetId, plan),
+    );
+  }
+
+  async function smartClose(kind, targetId, { force = false, onConfirmNeeded = null } = {}) {
+    let plan;
+    try {
+      plan = await planArchive(kind, targetId);
+    } catch {
+      // No live terminals (e.g. mod-only tab like Board) -> close directly
+      dispatchCloseCommand(kind, targetId);
+      return { archived: false, needsConfirm: false };
+    }
+
+    if (!plan.hasAgentSession) {
+      if (!force && plan.warnings.length > 0) {
+        if (onConfirmNeeded) onConfirmNeeded({ ...plan, smartClose: true });
+        return { archived: false, needsConfirm: true, plan };
+      }
+      markHandledAddrs(plan.addrs);
+      for (const a of plan.addrs) {
+        watchedPanes.delete(a);
+        stickyByAddr.delete(a);
+      }
+      dispatchCloseCommand(plan.kind, plan.targetId);
+      return { archived: false, needsConfirm: false };
+    }
+
+    if (!force && plan.warnings.length > 0) {
+      if (onConfirmNeeded) onConfirmNeeded({ ...plan, smartClose: true });
+      return { archived: false, needsConfirm: true, plan };
+    }
+
     return enqueue(`archive:${plan.kind}:${plan.targetId}`, () =>
       commitLocked(plan.kind, plan.targetId, plan),
     );
@@ -461,18 +583,21 @@ export function createController(deps) {
         (rec.terminals || []).map((t) => t.restored_addr).filter(Boolean),
       );
       const existingSpace = spaceOf(targetSpaceFull);
-      const spaceExistedBefore = Boolean(
-        existingSpace &&
-          deps
-            .panes()
-            .some(
-              (p) =>
-                (existingSpace.tabs || []).some((tb) => tb.id === p.tab) &&
-                !priorAttemptAddrs.has(p.terminal),
-            ),
-      ) || Boolean(existingSpace && !priorAttemptAddrs.size);
+      const spaceExistedBefore =
+        Boolean(
+          existingSpace &&
+            deps
+              .panes()
+              .some(
+                (p) =>
+                  (existingSpace.tabs || []).some((tb) => tb.id === p.tab) &&
+                  !priorAttemptAddrs.has(p.terminal),
+              ),
+        ) || Boolean(existingSpace && !priorAttemptAddrs.size);
 
-      const paneOrigTabLocal = localId(rec.tab_id || rec.terminals?.[0]?.tab_id || `tb${randomHex(10)}`);
+      const paneOrigTabLocal = localId(
+        rec.tab_id || rec.terminals?.[0]?.tab_id || `tb${randomHex(10)}`,
+      );
       const paneOrigTabFull = fullId(m, paneOrigTabLocal);
       const existingPaneTab = tabInfo(paneOrigTabFull);
       const preserveExistingTab =
@@ -608,17 +733,131 @@ export function createController(deps) {
     });
   }
 
+  async function reapClosedWatchedPanes(activeAddrs) {
+    const groups = new Map(); // `${machine}\0${space_id}\0${tab_id}` -> items
+    let stickyDirty = false;
+
+    for (const [addr, meta] of [...watchedPanes.entries()]) {
+      if (activeAddrs.has(addr)) continue;
+      if (meta.machine && !machineReady(meta.machine)) {
+        // Remote machine temporarily offline -> do NOT treat as closed!
+        continue;
+      }
+      const tm = termOf(addr);
+      if (tm && tm.state === "live") continue;
+
+      watchedPanes.delete(addr);
+      if (handledCloseAddrs.has(addr)) {
+        stickyByAddr.delete(addr);
+        stickyDirty = true;
+        continue;
+      }
+
+      const sticky = stickyByAddr.get(addr);
+      stickyByAddr.delete(addr);
+      stickyDirty = true;
+
+      if (!sticky || !sticky.session_id) {
+        continue;
+      }
+
+      const gkey = `${meta.machine || ""}\0${meta.space_id}\0${meta.tab_id}`;
+      if (!groups.has(gkey)) {
+        groups.set(gkey, { meta, terms: [] });
+      }
+      groups.get(gkey).terms.push({
+        tab_id: meta.tab_id,
+        tab_name: meta.tab_name,
+        tab_named: meta.tab_named,
+        tab_order: meta.tab_order,
+        pane_key: meta.pane_key,
+        cwd: sticky.cwd || meta.cwd || null,
+        argv: sticky.argv || null,
+        agent: sticky.agent,
+        session_id: sticky.session_id || null,
+        session_confidence: sticky.session_confidence || "none",
+        resume_cmd: sticky.resume_cmd || null,
+        transcript_path: sticky.transcript_path || null,
+        title: sticky.title || meta.title || "",
+      });
+    }
+
+    if (stickyDirty) persistSticky();
+    if (!groups.size) return;
+
+    let anyCommitted = false;
+    for (const { meta, terms } of groups.values()) {
+      const stillOpenSpace = spaceOf(fullId(meta.machine, meta.space_id));
+      const stillOpenTab = tabInfo(fullId(meta.machine, meta.tab_id));
+      const kind = !stillOpenSpace ? "space" : !stillOpenTab ? "tab" : "pane";
+      const tabLabel = meta.tab_named ? meta.tab_name : String((meta.tab_order || 0) + 1);
+      const title =
+        kind === "space"
+          ? meta.space_name
+          : kind === "tab"
+            ? `${meta.space_name} · ${tabLabel}`
+            : `${meta.space_name} · ${tabLabel} · ${terms[0].title || terms[0].agent}`;
+
+      try {
+        await deps.cli(["commit"], {
+          archive: {
+            id: `ar${randomHex(12)}`,
+            kind,
+            machine: meta.machine,
+            space_id: meta.space_id,
+            space_name: meta.space_name,
+            space_named: meta.space_named,
+            tab_id: kind === "space" ? null : meta.tab_id,
+            tab_name: kind === "space" ? null : meta.tab_name,
+            tab_named: kind === "space" ? false : meta.tab_named,
+            tab_order: kind === "space" ? null : meta.tab_order,
+            title,
+            layout_json: {
+              tabs: [{ tab_id: meta.tab_id, panes: terms.map((t) => t.pane_key) }],
+            },
+          },
+          terminals: terms,
+        });
+        anyCommitted = true;
+      } catch {}
+    }
+
+    if (anyCommitted) {
+      deps.setShared(VERSION_KEY, now());
+    }
+  }
+
   async function syncLiveCache() {
     const allPanes = deps.panes().filter((p) => p.terminal);
     const activeAddrs = new Set();
     const toQueryByMachine = new Map();
     const nextLive = {};
+    let stickyDirty = false;
 
     for (const p of allPanes) {
       const addr = p.terminal;
       const tm = termOf(addr);
       if (!tm || tm.state !== "live") continue;
       activeAddrs.add(addr);
+
+      const ti = tabInfo(p.tab);
+      if (ti) {
+        watchedPanes.set(addr, {
+          addr,
+          machine: ti.space.machine ?? null,
+          space_id: localId(ti.space.id),
+          space_name: ti.space.name,
+          space_named: Boolean(ti.space.named),
+          tab_id: localId(ti.tab.id),
+          tab_name: ti.tab.named ? ti.tab.name : "",
+          tab_named: Boolean(ti.tab.named),
+          tab_order: ti.order,
+          pane_key: p.pane,
+          cwd: p.cwd || ti.space.folder || null,
+          title: p.title || "",
+        });
+      }
+
       const sig = `${tm.status || ""}\0${p.cwd || ""}\0${p.title || ""}\0${p.tab}\0${p.pane}`;
       const hit = liveMemo.get(addr);
       if (hit && hit.sig === sig) {
@@ -659,6 +898,7 @@ export function createController(deps) {
         const { pane, sig } = validEntries[i];
         const res = resolved[i];
         if (!res) continue;
+        if (recordSticky(pane.terminal, res)) stickyDirty = true;
         const entry = {
           address: pane.terminal,
           host: hostKey(m),
@@ -675,6 +915,9 @@ export function createController(deps) {
       }
     }
 
+    if (stickyDirty) persistSticky();
+    await reapClosedWatchedPanes(activeAddrs);
+
     const serialized = JSON.stringify(nextLive);
     if (serialized !== lastLiveJson) {
       lastLiveJson = serialized;
@@ -687,6 +930,7 @@ export function createController(deps) {
     enqueue,
     planArchive,
     archiveTarget,
+    smartClose,
     restoreArchive,
     syncLiveCache,
   };

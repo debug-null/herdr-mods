@@ -12,6 +12,7 @@ import glob
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from typing import Any, Callable
@@ -46,14 +47,20 @@ STRIP_BOOL_FLAGS = {
     "--from-agy",
 }
 
-STRIP_VALUE_FLAGS = {
+SESSION_VALUE_FLAGS = {
     "-r",
     "--resume",
+    "-s",
     "--session",
     "--session-id",
     "--conversation",
     "--restore",
+}
+
+STRIP_VALUE_FLAGS = SESSION_VALUE_FLAGS | {
     "--fork",
+    "-p",
+    "--prompt",
 }
 
 KNOWN_BOOL_FLAGS = {
@@ -75,8 +82,9 @@ KNOWN_BOOL_FLAGS = {
     "--no-judge",
     "--thinking",
     "--no-thinking",
-    "-p",
     "--print",
+    "--auto",
+    "--standalone",
 }
 
 
@@ -145,9 +153,9 @@ def _extract_argv_session(argv: list[str] | None) -> str | None:
     for i, tok in enumerate(args):
         if "=" in tok:
             flag, val = tok.split("=", 1)
-            if flag in STRIP_VALUE_FLAGS and val:
+            if flag in SESSION_VALUE_FLAGS and val:
                 return val
-        elif tok in STRIP_VALUE_FLAGS and i + 1 < len(args):
+        elif tok in SESSION_VALUE_FLAGS and i + 1 < len(args):
             nxt = args[i + 1]
             if nxt and not nxt.startswith("-"):
                 return nxt
@@ -236,28 +244,134 @@ def sanitize_resume_cmd(
     return list(argv) if argv else None
 
 
+def _opencode_db_paths(home: str) -> list[str]:
+    root = os.path.join(home, ".local", "share", "opencode")
+    if not os.path.isdir(root):
+        return []
+    dbs = [
+        os.path.join(root, n)
+        for n in os.listdir(root)
+        if n.endswith(".db") and not n.endswith("-wal") and not n.endswith("-shm")
+    ]
+    dbs.sort(
+        key=lambda p: (
+            0 if os.path.basename(p) == "opencode.db" else 1,
+            -os.path.getsize(p) if os.path.exists(p) else 0,
+        )
+    )
+    return dbs
+
+
+def _resolve_opencode_db(
+    home: str, cwd: str | None, raw_title: str | None
+) -> tuple[str | None, str | None]:
+    t = (raw_title or "").strip()
+    if t.upper().startswith("OC |"):
+        t = t[4:].strip()
+    if not t or t.lower() == "opencode":
+        return None, None
+    norm_cwd = _norm_dir(cwd)
+    for db_path in _opencode_db_paths(home):
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        except sqlite3.Error:
+            continue
+        try:
+            tables = {
+                r[0]
+                for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in ("session_v2", "session"):
+                if tbl not in tables:
+                    continue
+                cols = {
+                    c[1] for c in con.execute(f"PRAGMA table_info({tbl})").fetchall()
+                }
+                parent_clause = "AND (parent_id IS NULL OR parent_id = '')" if "parent_id" in cols else ""
+                rows = con.execute(
+                    f"SELECT id, directory FROM {tbl} WHERE title = ? {parent_clause} ORDER BY time_updated DESC LIMIT 10",
+                    (t,),
+                ).fetchall()
+                if not rows:
+                    continue
+                if norm_cwd:
+                    for sid, directory in rows:
+                        if _norm_dir(directory) == norm_cwd:
+                            return str(sid), f"opencode:{db_path}:{sid}"
+                sid = str(rows[0][0])
+                return sid, f"opencode:{db_path}:{sid}"
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
+    return None, None
+
+
 def _find_claude_transcript(home: str, sid: str) -> str | None:
     pattern = os.path.join(home, ".claude", "projects", "*", f"{sid}.jsonl")
     hits = glob.glob(pattern)
     return hits[0] if hits else None
 
 
-def _resolve_claude_pid(home: str, pid: int | None) -> tuple[str | None, str | None]:
+def _first_claude_user_text(tx_path: str) -> str | None:
+    try:
+        with open(tx_path, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if idx > 150:
+                    break
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "custom-title" and d.get("customTitle"):
+                    return str(d["customTitle"]).strip()[:120]
+                if d.get("type") == "ai-title" and d.get("aiTitle"):
+                    return str(d["aiTitle"]).strip()[:120]
+                if d.get("type") == "user" and not d.get("isMeta") and not d.get("isSidechain"):
+                    content = (d.get("message") or {}).get("content")
+                    text = ""
+                    if isinstance(content, str):
+                        text = content
+                    elif isinstance(content, list):
+                        text = " ".join(
+                            p.get("text", "")
+                            for p in content
+                            if isinstance(p, dict) and p.get("type") == "text"
+                        )
+                    text = " ".join(text.split()).strip()
+                    if text and not text.startswith("<") and not text.startswith("# AGENTS.md"):
+                        return text[:120]
+    except OSError:
+        pass
+    return None
+
+
+def _resolve_claude_pid(
+    home: str, pid: int | None
+) -> tuple[str | None, str | None, str | None]:
     if not pid or not str(pid).isdigit():
-        return None, None
+        return None, None, None
     meta_path = os.path.join(home, ".claude", "sessions", f"{pid}.json")
     try:
         with open(meta_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         sid = data.get("sessionId")
+        meta_name = data.get("name")
     except (OSError, ValueError):
-        return None, None
+        return None, None, None
     if not sid or not isinstance(sid, str):
-        return None, None
+        return None, None, None
     tx = _find_claude_transcript(home, sid)
     if not tx:
-        return None, None
-    return sid, tx
+        return None, None, None
+    picked_name = (
+        str(meta_name).strip()[:120]
+        if isinstance(meta_name, str) and meta_name.strip()
+        else _first_claude_user_text(tx)
+    )
+    return sid, tx, picked_name
 
 
 def _devin_transcript_cwd(tx_path: str) -> str | None:
@@ -404,6 +518,7 @@ def resolve_terminal(
     session_id: str | None = None
     confidence = "none"
     tx_path: str | None = None
+    session_title: str | None = None
 
     # 1. records (exact)
     records = hc_info.get("records")
@@ -419,9 +534,11 @@ def resolve_terminal(
         if picked_sid:
             session_id = str(picked_sid)
             confidence = "exact"
-            if agent == "shell" or agent == "other":
-                meta = records.get(picked_sid) or {}
-                if isinstance(meta, dict) and meta.get("app"):
+            meta = records.get(picked_sid) or {}
+            if isinstance(meta, dict):
+                if meta.get("title"):
+                    session_title = str(meta["title"]).strip()
+                if (agent == "shell" or agent == "other") and meta.get("app"):
                     agent = normalize_agent(meta.get("app"), argv, fg_name)
 
     # 2. labels (label)
@@ -452,11 +569,19 @@ def resolve_terminal(
 
     # 4. Agent-specific PID lookup (exact)
     if not session_id and agent == "claude":
-        sid, tx = _resolve_claude_pid(home_dir, fg_pid)
+        sid, tx, cname = _resolve_claude_pid(home_dir, fg_pid)
         if sid:
             session_id, tx_path, confidence = sid, tx, "exact"
+            if cname:
+                session_title = cname
     elif not session_id and agent == "devin":
         sid, tx = _resolve_devin_pid(home_dir, fg_pid, cwd, children_fn, start_fn)
+        if sid:
+            session_id, tx_path, confidence = sid, tx, "exact"
+    elif not session_id and agent == "opencode":
+        sid, tx = _resolve_opencode_db(
+            home_dir, cwd, hc_info.get("title") or status.get("title")
+        )
         if sid:
             session_id, tx_path, confidence = sid, tx, "exact"
 
@@ -468,6 +593,10 @@ def resolve_terminal(
 
     if session_id and not tx_path and agent == "claude":
         tx_path = _find_claude_transcript(home_dir, session_id)
+    elif session_id and not tx_path and agent == "opencode":
+        dbs = _opencode_db_paths(home_dir)
+        if dbs:
+            tx_path = f"opencode:{dbs[0]}:{session_id}"
     elif session_id and not tx_path and agent == "devin":
         cand = os.path.join(
             home_dir, ".local", "share", "devin", "cli", "transcripts", f"{session_id}.json"
@@ -487,6 +616,10 @@ def resolve_terminal(
 
     resume_cmd = sanitize_resume_cmd(agent, argv, session_id, tx_path)
 
+    raw_title = (hc_info.get("title") or status.get("title") or "").strip()
+    generic = raw_title.lower() in {"", "claude", "claude code", "opencode", "devin", "codex", "omp", "pi", "cursor", "agy", "zsh", "bash", "sh"}
+    final_title = (session_title if (generic and session_title) else raw_title) or session_title or fg_name or ""
+
     return {
         "address": hc_info.get("address"),
         "agent": agent,
@@ -496,7 +629,7 @@ def resolve_terminal(
         "cwd": cwd,
         "argv": argv,
         "resume_cmd": resume_cmd,
-        "title": hc_info.get("title") or status.get("title") or fg_name or "",
+        "title": final_title,
         "needs_confirm": needs_confirm,
         "confirm_reason": confirm_reason,
     }

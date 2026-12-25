@@ -41,6 +41,27 @@ function targetCwd(tg) {
 function paneItems(p, actionsList) {
   p = p ?? {};
   const tg = p.target ?? {};
+  if (p.tab === "tab") {
+    return [
+      { label: "重命名标签页", cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
+      { label: "新建标签页", cmd: "tab.new", args: { space: tg.space }, icon: "plus" },
+      {
+        label: "立即归档至左侧栏",
+        cmd: `archive.archive-tab-${tg.id}`,
+        args: {},
+        icon: "archive",
+        sep: true,
+        hint: shortcut("archive.archive-tab"),
+      },
+      {
+        label: "关闭标签页（有会话自动归档）",
+        cmd: `archive.smart-close-tab-${tg.id}`,
+        args: {},
+        icon: "x",
+        hint: shortcut("archive.smart-close-tab"),
+      },
+    ];
+  }
   const all = terminals();
   const term = all.find((t) => t.address === tg.terminal);
   const parent = term?.parent && all.find((t) => t.address === term.parent);
@@ -71,20 +92,27 @@ function paneItems(p, actionsList) {
     ...(inTab
       ? [
           {
-            label: "归档此窗格",
+            label: "归档此窗格至左侧栏",
             cmd: `archive.archive-pane-${tg.pane}`,
             args: {},
             icon: "archive",
             sep: true,
           },
           {
-            label: "归档此标签页",
+            label: "归档此标签页至左侧栏",
             cmd: `archive.archive-tab-${targetPane.tab}`,
             args: {},
             icon: "archive",
             hint: shortcut("archive.archive-tab"),
           },
-          { label: "关闭窗格", cmd: "pane.close", args: { pane: tg.pane }, icon: "x", sep: true },
+          {
+            label: "关闭窗格（有会话自动归档）",
+            cmd: `archive.smart-close-pane-${tg.pane}`,
+            args: {},
+            icon: "x",
+            sep: true,
+            hint: shortcut("archive.smart-close-pane"),
+          },
         ]
       : []),
   ];

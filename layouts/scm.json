@@ -56,6 +56,19 @@
                 "weight": 1
               },
               "min": 90
+            },
+            {
+              "id": "archive-shelf",
+              "type": "block",
+              "content": {
+                "mod": "archive",
+                "props": {
+                  "mode": "shelf"
+                }
+              },
+              "size": {
+                "px": 34
+              }
             }
           ]
         },

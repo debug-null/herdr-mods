@@ -46,6 +46,42 @@ class ArchiveResolveTests(unittest.TestCase):
         )
         self.assertFalse(res["needs_confirm"])
 
+    def test_opencode_idle_resolves_from_session_v2_db_and_strips_prompt_flag(self):
+        import sqlite3
+
+        oc_dir = os.path.join(self.home, ".local", "share", "opencode")
+        os.makedirs(oc_dir, exist_ok=True)
+        db_file = os.path.join(oc_dir, "opencode.db")
+        con = sqlite3.connect(db_file)
+        with con:
+            con.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER)"
+            )
+            con.execute(
+                "INSERT INTO session_v2 VALUES (?, NULL, ?, ?, ?, ?)",
+                ("ses_idle_db_1", "/Users/user/github/herdr-mods", "要求仅回复好的", 1000, 2000),
+            )
+        con.close()
+
+        info = {
+            "address": "t46",
+            "cwd": "/Users/user/github/herdr-mods",
+            "foreground": {
+                "argv": ["opencode", "--prompt", "请只回复两个字：好的"],
+                "cwd": "/Users/user/github/herdr-mods",
+                "name": "opencode",
+                "pid": 23905,
+            },
+            "status": {"app": "opencode", "state": "idle"},
+            "title": "OC | 要求仅回复好的",
+        }
+        res = resolve.resolve_terminal(info, home=self.home)
+        self.assertEqual(res["agent"], "opencode")
+        self.assertEqual(res["session_id"], "ses_idle_db_1")
+        self.assertEqual(res["session_confidence"], "exact")
+        self.assertEqual(res["transcript_path"], f"opencode:{db_file}:ses_idle_db_1")
+        self.assertEqual(res["resume_cmd"], ["opencode", "--session", "ses_idle_db_1"])
+
     def test_omp_alma_session_label(self):
         info = {
             "address": "mac-mini/t1x",
@@ -86,7 +122,7 @@ class ArchiveResolveTests(unittest.TestCase):
         os.makedirs(proj_dir, exist_ok=True)
 
         with open(os.path.join(sessions_dir, "1234.json"), "w", encoding="utf-8") as f:
-            json.dump({"pid": 1234, "sessionId": sid, "cwd": "/repo"}, f)
+            json.dump({"pid": 1234, "sessionId": sid, "cwd": "/repo", "name": "修复登录鉴权"}, f)
         tx_path = os.path.join(proj_dir, f"{sid}.jsonl")
         with open(tx_path, "w", encoding="utf-8") as f:
             f.write('{"type":"user"}\n')
@@ -113,6 +149,7 @@ class ArchiveResolveTests(unittest.TestCase):
         self.assertEqual(res["session_id"], sid)
         self.assertEqual(res["session_confidence"], "exact")
         self.assertEqual(res["transcript_path"], tx_path)
+        self.assertEqual(res["title"], "修复登录鉴权")
         self.assertEqual(
             res["resume_cmd"],
             [
