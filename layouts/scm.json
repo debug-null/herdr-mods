@@ -22,6 +22,19 @@
           "window_drag": true
         },
         {
+          "id": "bots-shelf",
+          "type": "block",
+          "content": {
+            "mod": "bots",
+            "props": {
+              "mode": "shelf"
+            }
+          },
+          "size": {
+            "px": 36
+          }
+        },
+        {
           "id": "board-entry",
           "type": "block",
           "content": {

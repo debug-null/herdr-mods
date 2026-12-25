@@ -95,6 +95,7 @@ export default class BotsShelfView extends View {
         this.submitCreate(cx);
       });
       if (checking()) return;
+      this._openedAt = Date.now();
       this.handle.focus();
       cx.timer.after(16, (cx) => {
         this.shown = true;
@@ -102,6 +103,22 @@ export default class BotsShelfView extends View {
       });
       cx.timer.after(45, () => this.nameInput?.focus());
       this.loadBundle(cx, true);
+      cx.timer.every(250, () => {
+        const closedAt = Number(shared("bots.close_create") || 0);
+        if (closedAt > this._openedAt) {
+          const ov = props()?.overlay;
+          if (ov) closeOverlay(ov);
+        }
+      });
+      cx.spawn(async () => {
+        for (;;) {
+          const cmd = String((await nextCommand()) || "").trim();
+          if (cmd === "close-create") {
+            const ov = props()?.overlay;
+            if (ov) closeOverlay(ov);
+          }
+        }
+      });
       return;
     }
 
@@ -151,6 +168,12 @@ export default class BotsShelfView extends View {
       this.loadBundle(cx, false);
     } else if (cmd === "new") {
       this.openCreateModal();
+    } else if (cmd === "close-create") {
+      setShared("bots.close_create", Date.now());
+      if (this._createOverlayId) {
+        closeOverlay(this._createOverlayId);
+        this._createOverlayId = null;
+      }
     } else if (cmd === "open") {
       if (this.bots.length) this.openBotChat(this.bots[0].id);
       else this.openCreateModal();
@@ -213,7 +236,11 @@ export default class BotsShelfView extends View {
   }
 
   openCreateModal() {
-    openOverlay({
+    if (this._createOverlayId) {
+      closeOverlay(this._createOverlayId);
+      this._createOverlayId = null;
+    }
+    this._createOverlayId = openOverlay({
       mod: "bots",
       kind: "dialog",
       frame: "none",
@@ -225,14 +252,17 @@ export default class BotsShelfView extends View {
 
   openBotChat(botId) {
     if (!botId) return;
+    setShared("bots.close_create", Date.now());
+    if (this._createOverlayId) {
+      closeOverlay(this._createOverlayId);
+      this._createOverlayId = null;
+    }
     openOverlay({
       mod: "bot-chat",
       kind: "window",
       frame: "none",
       key: `bot-chat-${botId}`,
       keep: true,
-      width: 560,
-      height: 670,
       props: { botId },
     });
   }

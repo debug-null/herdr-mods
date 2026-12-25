@@ -10,7 +10,7 @@ export const AGENT_ICONS = {
   pi: { name: "Pi", icon: "icons/pi.svg", tint: true },
   omp: { name: "OMP", icon: "icons/pi.svg", tint: true },
   cursor: { name: "Cursor", icon: "icons/cursor.svg", tint: false },
-  opencode: { name: "OpenCode", icon: "icons/opencode.svg", tint: false },
+  opencode: { name: "OpenCode", icon: "icons/opencode.svg", tint: true },
   antigravity: { name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
   devin: { name: "Devin", icon: "icons/devin.png", tint: false },
 };

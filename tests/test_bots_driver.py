@@ -156,7 +156,7 @@ class BotsDriverTests(unittest.TestCase):
                         2000,
                         2800,
                         json.dumps(
-                            {"type": "text", "text": "根因是缺少 NODE_ENV 环境变量。"}
+                            {"type": "text", "text": "根因是缺少 `NODE_ENV` 环境变量（**必改**）。"}
                         ),
                     ),
                 ],
@@ -180,8 +180,8 @@ class BotsDriverTests(unittest.TestCase):
         self.assertEqual(len(res["messages"][1]["tools"]), 1)
         self.assertEqual(res["messages"][1]["tools"][0]["name"], "read")
         self.assertNotIn("internal thought", res["messages"][1]["text"])
-        # last_preview prefers clean conclusion after last tool call
-        self.assertEqual(res["last_preview"], "根因是缺少 NODE_ENV 环境变量。")
+        # last_preview prefers clean conclusion after last tool call, with Markdown stripped for plain-text shelf
+        self.assertEqual(res["last_preview"], "根因是缺少 NODE_ENV 环境变量（必改）。")
 
     def test_claude_and_devin_transcript_parsing(self):
         # Claude transcript

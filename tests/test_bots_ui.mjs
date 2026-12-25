@@ -11,6 +11,7 @@ import {
   reconcilePendingMessages,
 } from "../mods/bot-chat/helpers.js";
 import { buildBotHcRunArgs } from "../mods/bot-chat/runtime.js";
+import { filterNonBotAgents } from "../mods/agents/helpers.js";
 
 const NOW = 1_798_205_000_000;
 
@@ -182,4 +183,22 @@ test("buildBotHcRunArgs constructs hidden cross-machine hc run invocation with h
   assert.ok(args.includes("--no-parent"));
   assert.ok(args.includes("--keep"));
 });
+
+test("filterNonBotAgents hides herdr.bot terminals and __herdr_bots__ space from Agents panel", () => {
+  const terminals = [
+    { address: "t1", state: "live", labels: {} },
+    { address: "t_bot", state: "live", labels: { "herdr.bot": "chief" } },
+  ];
+  const agents = [
+    { address: "t1", space_name: "herdr-mods", status: "working" },
+    { address: "t_bot", space_name: "__herdr_bots__", status: "idle" },
+    { address: "t_orphan_bot", space_name: "__herdr_bots__", status: "idle" },
+  ];
+  const visible = filterNonBotAgents(agents, terminals);
+  assert.deepEqual(
+    visible.map((a) => a.address),
+    ["t1"],
+  );
+});
+
 

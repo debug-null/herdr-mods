@@ -48,6 +48,15 @@ def _one_line(val: Any, limit: int = 160) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def _plain_preview(val: Any, limit: int = 140) -> str:
+    s = str(val or "")
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"(\*\*|__)(.+?)\1", r"\2", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"^\s*#{1,6}\s+", "", s, flags=re.MULTILINE)
+    return _one_line(s, limit)
+
+
 def _norm_dir(p: str | None) -> str | None:
     return os.path.normpath(os.path.expanduser(p)) if p else None
 
@@ -230,7 +239,7 @@ class _TurnAccumulator:
                     continue
                 cand = after or body
                 if cand:
-                    last_preview = _one_line(cand, 140)
+                    last_preview = _plain_preview(cand, 140)
                 elif m["tools"]:
                     last_preview = f"调用了 {len(m['tools'])} 个工具"
             out.append(m)

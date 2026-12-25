@@ -23,6 +23,7 @@ import {
   exec,
   hc,
   machines,
+  nextCommand,
   notify,
   props,
   run,
@@ -159,6 +160,39 @@ export default class BotChatWindow extends View {
 
     this.bootstrap(cx);
     cx.timer.every(2000, (cx) => this.pollTick(cx));
+
+    cx.spawn(async () => {
+      for (;;) {
+        const raw = await nextCommand();
+        const cmd = String(raw || "").trim();
+        if (!cmd) continue;
+        if (cmd === "close") {
+          const ov = props()?.overlay;
+          if (ov) closeOverlay(ov);
+        } else if (cmd === "view:persona") {
+          this.tabView = "persona";
+          this.minimized = false;
+          cx.notify();
+        } else if (cmd === "view:chat") {
+          this.tabView = "chat";
+          this.minimized = false;
+          cx.notify();
+        } else if (cmd === "min") {
+          this.minimized = true;
+          cx.notify();
+        } else if (cmd === "expand") {
+          this.minimized = false;
+          cx.notify();
+        } else if (cmd.startsWith("say:")) {
+          const msg = cmd.slice(4).trim();
+          if (msg) {
+            this.tabView = "chat";
+            this.minimized = false;
+            this.submitMessage(cx, msg);
+          }
+        }
+      }
+    });
   }
 
   activeChat() {
@@ -1502,7 +1536,8 @@ export default class BotChatWindow extends View {
     return v_flex()
       .id("bot-chat-root")
       .track_focus(this.handle)
-      .size_full()
+      .w(560)
+      .h(664)
       .p(8)
       .on_key_down((e, cx) => {
         if (e.keystroke === "cmd-s" && this.tabView === "persona") {

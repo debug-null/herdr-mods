@@ -22,7 +22,7 @@ export const AVATAR_ICONS = {
 };
 
 export const BOT_AGENT_CATALOG = [
-  { id: "opencode", name: "OpenCode", icon: "icons/opencode.svg", tint: false },
+  { id: "opencode", name: "OpenCode", icon: "icons/opencode.svg", tint: true },
   { id: "claude", name: "Claude", icon: "icons/claude.svg", tint: false },
   { id: "devin", name: "Devin", icon: "icons/devin.png", tint: false },
   { id: "omp", name: "OMP", icon: "icons/pi.svg", tint: true },

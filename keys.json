@@ -67,6 +67,7 @@
     "cmd-shift-k": "board-entry.open",
     "cmd-shift-j": "sched-entry.open",
     "cmd-shift-y": "status-pro.prompts",
+    "cmd-shift-m": "bots.open",
     "cmd-shift-a": "archive.archive-tab",
     "cmd-alt-shift-a": "archive.archive-space"
   },
