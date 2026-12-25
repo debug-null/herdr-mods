@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""herdr-bot — CLI for Herdr cross-machine persistent Bots (Phase 1)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+PARENT_DIR = os.path.dirname(SCRIPT_DIR)
+if PARENT_DIR not in sys.path:
+    sys.path.insert(0, PARENT_DIR)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    from bots import db, remote_driver, templates  # type: ignore
+except ImportError:
+    import importlib.util
+
+    def _load_local(mod_name: str, filename: str):
+        spec = importlib.util.spec_from_file_location(
+            mod_name, os.path.join(SCRIPT_DIR, filename)
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    templates = _load_local("bots.templates", "templates.py")
+    db = _load_local("bots.db", "db.py")
+    remote_driver = _load_local("bots.remote_driver", "remote_driver.py")
+
+
+def _app_bin() -> str:
+    explicit = os.environ.get("HERDR_APP_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("herdr-app")
+    if found:
+        return found
+    fb = os.path.expanduser("~/.local/bin/herdr-app")
+    return fb if os.path.exists(fb) else "herdr-app"
+
+
+def _bump_ui() -> None:
+    try:
+        subprocess.run(
+            [_app_bin(), "do", "bots.bump"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _emit(data: object, as_json: bool = True) -> int:
+    if as_json:
+        sys.stdout.write(json.dumps(data, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(str(data) + "\n")
+    return 0
+
+
+def cmd_templates(args: argparse.Namespace) -> int:
+    items = templates.list_templates()
+    if args.json:
+        return _emit(items, True)
+    for t in items:
+        sys.stdout.write(f"{t['id']}\t{t['name']}\t{t['tagline']}\n")
+    return 0
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        items = db.list_bots(conn)
+    finally:
+        conn.close()
+    if args.json:
+        return _emit(items, True)
+    if not items:
+        sys.stdout.write("（暂无 Bot）\n")
+        return 0
+    for b in items:
+        where = b["machine"] or "local"
+        sys.stdout.write(f"{b['id']}\t{b['name']}\t[{b['agent']}@{where}]\n")
+    return 0
+
+
+def cmd_bundle(_args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        out = {
+            "bots": db.list_bots(conn),
+            "templates": templates.list_templates(),
+        }
+    finally:
+        conn.close()
+    return _emit(out, True)
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        bot = db.get_bot(conn, args.bot_id)
+        if not bot:
+            sys.stderr.write(f"herdr-bot: 未找到 Bot {args.bot_id}\n")
+            return 1
+        persona = db.read_persona(bot_id=args.bot_id)
+        active_cid = bot["active_chat_id"]
+        cached = db.get_transcript_cache(conn, active_cid)
+    finally:
+        conn.close()
+    return _emit(
+        {
+            "bot": bot,
+            "persona": persona,
+            "cached": cached,
+            "templates": templates.list_templates(),
+        },
+        True,
+    )
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    soul_in = sys.stdin.read() if args.soul_stdin else args.soul
+    conn = db.open_db()
+    try:
+        bot = db.create_bot(
+            conn,
+            bot_id=args.id,
+            name=args.name,
+            template_id=args.template,
+            agent=args.agent,
+            machine=args.machine,
+            model=args.model,
+            effort=args.effort,
+            avatar=args.avatar,
+            color=args.color,
+            soul=soul_in,
+        )
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(bot, True)
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        bot = db.update_bot(
+            conn,
+            bot_id=args.bot_id,
+            name=args.name,
+            agent=args.agent,
+            model=args.model if args.model is not None else "__UNSET__",
+            effort=args.effort if args.effort is not None else "__UNSET__",
+            avatar=args.avatar,
+            color=args.color,
+            machine=args.machine if args.machine is not None else "__UNSET__",
+        )
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(bot, True)
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        trash = db.delete_bot(conn, bot_id=args.bot_id)
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit({"ok": True, "trash": trash}, True)
+
+
+def cmd_chat_new(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        chat = db.create_topic_chat(conn, bot_id=args.bot_id, title=args.title)
+        bot = db.get_bot(conn, args.bot_id)
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit({"chat": chat, "bot": bot}, True)
+
+
+def cmd_chat_select(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        bot = db.select_chat(conn, args.bot_id, args.chat_id)
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(bot, True)
+
+
+def cmd_chat_archive(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        bot = db.archive_chat(conn, args.bot_id, args.chat_id)
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(bot, True)
+
+
+def cmd_mark_read(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.mark_bot_read(conn, args.bot_id)
+    finally:
+        conn.close()
+    return _emit({"ok": True}, True)
+
+
+def cmd_persona_get(args: argparse.Namespace) -> int:
+    return _emit(db.read_persona(bot_id=args.bot_id), True)
+
+
+def cmd_persona_set(args: argparse.Namespace) -> int:
+    payload = {}
+    if args.stdin_json:
+        payload = json.loads(sys.stdin.read() or "{}")
+    soul = payload.get("soul") if "soul" in payload else args.soul
+    memory = payload.get("memory") if "memory" in payload else args.memory
+    conn = db.open_db()
+    try:
+        res = db.write_persona(conn, bot_id=args.bot_id, soul=soul, memory=memory)
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(res, True)
+
+
+def cmd_remote_sync_payload(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        bot = db.get_bot(conn, args.bot_id)
+        if not bot:
+            sys.stderr.write(f"no such bot: {args.bot_id}\n")
+            return 1
+        db.write_bot_home(db.default_bots_root(), bot)
+        p = db.read_persona(bot_id=args.bot_id)
+        bot_json_path = os.path.join(p["home"], "bot.json")
+        with open(bot_json_path, "r", encoding="utf-8") as f:
+            bot_json_text = f.read()
+    finally:
+        conn.close()
+
+    return _emit(
+        {
+            "bot_id": args.bot_id,
+            "root_files": {
+                "RULES.md": p["rules_md"],
+                "OWNER.md": p["owner_md"],
+            },
+            "files": {
+                "SOUL.md": p["soul"],
+                "MEMORY.md": p["memory"],
+                "AGENTS.md": p["agents_md"],
+                "CLAUDE.md": p["claude_md"],
+                "bot.json": bot_json_text,
+            },
+        },
+        True,
+    )
+
+
+def cmd_prepare_send(args: argparse.Namespace) -> int:
+    user_text = sys.stdin.read().strip()
+    conn = db.open_db()
+    try:
+        bot = db.get_bot(conn, args.bot_id)
+        if not bot:
+            sys.stderr.write(f"no such bot: {args.bot_id}\n")
+            return 1
+        cid = args.chat or bot["active_chat_id"]
+        chat = db.get_chat(conn, cid)
+        if not chat:
+            sys.stderr.write(f"no such chat: {cid}\n")
+            return 1
+        diff_note = db.consume_persona_diff(conn, chat_id=cid)
+        is_new = chat["transcript_ref"] is None and (
+            chat["session_id"] is None or chat["agent"] == "claude"
+        )
+        launch_argv = remote_driver.build_launch_argv(
+            agent=chat["agent"],
+            session_id=chat["session_id"],
+            is_new=is_new,
+            model=chat["model"],
+            effort=chat["effort"],
+            transcript_ref=chat["transcript_ref"],
+        )
+        other_sids = [
+            c["session_id"]
+            for c in db.list_chats(conn, args.bot_id, include_archived=True)
+            if c["id"] != cid and c.get("session_id")
+        ]
+        persona = db.read_persona(bot_id=args.bot_id)
+    finally:
+        conn.close()
+
+    full_payload = f"{diff_note}\n\n{user_text}" if diff_note else user_text
+    return _emit(
+        {
+            "bot": bot,
+            "chat": chat,
+            "bot_home": persona["home"],
+            "launch_argv": launch_argv,
+            "exclude_sids": other_sids,
+            "payload": full_payload,
+            "persona_updated": bool(diff_note),
+        },
+        True,
+    )
+
+
+def cmd_record_transcript(args: argparse.Namespace) -> int:
+    data = json.loads(sys.stdin.read() or "{}")
+    messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+    sid = data.get("session_id")
+    tref = data.get("transcript_ref")
+    preview = data.get("last_preview")
+    latest_ts = max((int(m.get("time") or 0) for m in messages), default=0)
+
+    conn = db.open_db()
+    try:
+        db.bind_chat_session(
+            conn,
+            args.chat_id,
+            session_id=sid,
+            transcript_ref=tref,
+            last_preview=preview,
+            activity_at=latest_ts or None,
+        )
+        if messages:
+            db.save_transcript_cache(conn, args.chat_id, messages)
+    finally:
+        conn.close()
+    return _emit({"ok": True}, True)
+
+
+def cmd_local_transcript(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        bot = db.get_bot(conn, args.bot_id)
+        if not bot:
+            sys.stderr.write(f"no such bot: {args.bot_id}\n")
+            return 1
+        cid = args.chat or bot["active_chat_id"]
+        chat = db.get_chat(conn, cid)
+        if not chat:
+            sys.stderr.write(f"no such chat: {cid}\n")
+            return 1
+        other_sids = [
+            c["session_id"]
+            for c in db.list_chats(conn, args.bot_id, include_archived=True)
+            if c["id"] != cid and c.get("session_id")
+        ]
+        persona = db.read_persona(bot_id=args.bot_id)
+        res = remote_driver.read_chat_transcript(
+            agent=chat["agent"],
+            bot_home=persona["home"],
+            session_id=chat["session_id"],
+            transcript_ref=chat["transcript_ref"],
+            exclude_sids=other_sids,
+        )
+        if res.get("session_id") or res.get("messages"):
+            latest_ts = max(
+                (int(m.get("time") or 0) for m in res.get("messages") or []),
+                default=0,
+            )
+            db.bind_chat_session(
+                conn,
+                cid,
+                session_id=res.get("session_id"),
+                transcript_ref=res.get("transcript_ref"),
+                last_preview=res.get("last_preview") or None,
+                activity_at=latest_ts or None,
+            )
+        if res.get("messages"):
+            db.save_transcript_cache(conn, cid, res["messages"])
+    finally:
+        conn.close()
+    return _emit(res, True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="herdr-bot", description="Herdr 跨机常驻个人 Bot 管理 CLI")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp_tpl = sub.add_parser("templates")
+    sp_tpl.add_argument("--json", action="store_true")
+    sp_tpl.set_defaults(func=cmd_templates)
+
+    sp_ls = sub.add_parser("ls")
+    sp_ls.add_argument("--json", action="store_true")
+    sp_ls.set_defaults(func=cmd_ls)
+
+    sp_bd = sub.add_parser("bundle")
+    sp_bd.add_argument("--json", action="store_true")
+    sp_bd.set_defaults(func=cmd_bundle)
+
+    sp_sh = sub.add_parser("show")
+    sp_sh.add_argument("bot_id")
+    sp_sh.add_argument("--json", action="store_true")
+    sp_sh.set_defaults(func=cmd_show)
+
+    sp_cr = sub.add_parser("create")
+    sp_cr.add_argument("--id")
+    sp_cr.add_argument("--name", required=True)
+    sp_cr.add_argument("--template", default="chief")
+    sp_cr.add_argument("--agent")
+    sp_cr.add_argument("--machine")
+    sp_cr.add_argument("--model")
+    sp_cr.add_argument("--effort")
+    sp_cr.add_argument("--avatar")
+    sp_cr.add_argument("--color")
+    sp_cr.add_argument("--soul")
+    sp_cr.add_argument("--soul-stdin", action="store_true")
+    sp_cr.add_argument("--json", action="store_true")
+    sp_cr.set_defaults(func=cmd_create)
+
+    sp_up = sub.add_parser("update")
+    sp_up.add_argument("bot_id")
+    sp_up.add_argument("--name")
+    sp_up.add_argument("--agent")
+    sp_up.add_argument("--machine")
+    sp_up.add_argument("--model")
+    sp_up.add_argument("--effort")
+    sp_up.add_argument("--avatar")
+    sp_up.add_argument("--color")
+    sp_up.add_argument("--json", action="store_true")
+    sp_up.set_defaults(func=cmd_update)
+
+    sp_dl = sub.add_parser("delete")
+    sp_dl.add_argument("bot_id")
+    sp_dl.add_argument("--json", action="store_true")
+    sp_dl.set_defaults(func=cmd_delete)
+
+    sp_cn = sub.add_parser("chat-new")
+    sp_cn.add_argument("bot_id")
+    sp_cn.add_argument("--title", required=True)
+    sp_cn.add_argument("--json", action="store_true")
+    sp_cn.set_defaults(func=cmd_chat_new)
+
+    sp_cs = sub.add_parser("chat-select")
+    sp_cs.add_argument("bot_id")
+    sp_cs.add_argument("chat_id")
+    sp_cs.add_argument("--json", action="store_true")
+    sp_cs.set_defaults(func=cmd_chat_select)
+
+    sp_ca = sub.add_parser("chat-archive")
+    sp_ca.add_argument("bot_id")
+    sp_ca.add_argument("chat_id")
+    sp_ca.add_argument("--json", action="store_true")
+    sp_ca.set_defaults(func=cmd_chat_archive)
+
+    sp_mr = sub.add_parser("mark-read")
+    sp_mr.add_argument("bot_id")
+    sp_mr.set_defaults(func=cmd_mark_read)
+
+    sp_pg = sub.add_parser("persona-get")
+    sp_pg.add_argument("bot_id")
+    sp_pg.add_argument("--json", action="store_true")
+    sp_pg.set_defaults(func=cmd_persona_get)
+
+    sp_ps = sub.add_parser("persona-set")
+    sp_ps.add_argument("bot_id")
+    sp_ps.add_argument("--soul")
+    sp_ps.add_argument("--memory")
+    sp_ps.add_argument("--stdin-json", action="store_true")
+    sp_ps.add_argument("--json", action="store_true")
+    sp_ps.set_defaults(func=cmd_persona_set)
+
+    sp_rs = sub.add_parser("remote-sync-payload")
+    sp_rs.add_argument("bot_id")
+    sp_rs.set_defaults(func=cmd_remote_sync_payload)
+
+    sp_pp = sub.add_parser("prepare-send")
+    sp_pp.add_argument("bot_id")
+    sp_pp.add_argument("--chat")
+    sp_pp.add_argument("--json", action="store_true")
+    sp_pp.set_defaults(func=cmd_prepare_send)
+
+    sp_rt = sub.add_parser("record-transcript")
+    sp_rt.add_argument("chat_id")
+    sp_rt.set_defaults(func=cmd_record_transcript)
+
+    sp_lt = sub.add_parser("local-transcript")
+    sp_lt.add_argument("bot_id")
+    sp_lt.add_argument("--chat")
+    sp_lt.set_defaults(func=cmd_local_transcript)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
