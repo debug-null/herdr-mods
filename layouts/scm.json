@@ -265,6 +265,14 @@
       },
       "edge": "bottom",
       "align": "start"
+    },
+    {
+      "id": "archive-ctrl",
+      "content": {
+        "mod": "archive"
+      },
+      "edge": "bottom",
+      "align": "start"
     }
   ],
   "titlebar": "none",

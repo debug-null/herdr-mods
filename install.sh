@@ -15,7 +15,7 @@ for arg in "$@"; do
 done
 
 echo "==> 目标目录: $APP"
-mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$APP/reflections/digests" "$HOME/.local/bin"
+mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$APP/archive" "$APP/data" "$APP/reflections/digests" "$HOME/.local/bin"
 
 # 1. Backup existing scm.json & keys.json if present
 [ -f "$APP/layouts/scm.json" ] && cp "$APP/layouts/scm.json" "$APP/layouts/scm.json.bak-$TS"
@@ -51,10 +51,14 @@ chmod +x "$APP/board/board"
 cp "$SRC/reflections/reflect.py" "$SRC/reflections/prompt.md" "$APP/reflections/"
 chmod +x "$APP/reflections/reflect.py"
 
+cp "$SRC/archive/archive" "$SRC/archive/db.py" "$SRC/archive/resolve.py" "$SRC/archive/AGENTS.md" "$APP/archive/"
+chmod +x "$APP/archive/archive" "$APP/archive/resolve.py"
+
 # 5. Symlink CLIs into ~/.local/bin
 ln -sfn "$APP/sched/sched" "$HOME/.local/bin/herdr-sched"
 ln -sfn "$APP/board/board" "$HOME/.local/bin/herdr-board"
 ln -sfn "$APP/reflections/reflect.py" "$HOME/.local/bin/herdr-reflect"
+ln -sfn "$APP/archive/archive" "$HOME/.local/bin/herdr-archive"
 
 # 6. Install & symlink Agent Skills across Claude / Cursor / Codex
 echo "==> 同步 Agent Skills (herdr-sched / herdr-board)..."

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """SQLite WAL storage for Herdr session archives, audit events, and lifecycle state."""
 
+from __future__ import annotations
+
 import json
 import os
 import secrets

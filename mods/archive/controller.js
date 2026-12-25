@@ -341,9 +341,16 @@ export function createController(deps) {
     return inspectTopology(topo);
   }
 
-  async function commitLocked(kind, targetId) {
-    const topo = resolveTargetTopology(kind, targetId);
-    const snap = await inspectTopology(topo);
+  async function commitLocked(kind, targetId, freshPlan = null) {
+    let snap = freshPlan;
+    if (
+      !snap ||
+      !snap.addrs?.length ||
+      !snap.addrs.every((a) => termOf(a)?.state === "live")
+    ) {
+      const topo = resolveTargetTopology(kind, targetId);
+      snap = await inspectTopology(topo);
+    }
     const committed = await deps.cli(["commit"], {
       archive: snap.archive,
       terminals: snap.terminals,
@@ -392,7 +399,7 @@ export function createController(deps) {
       return { needsConfirm: true, plan };
     }
     return enqueue(`archive:${plan.kind}:${plan.targetId}`, () =>
-      commitLocked(plan.kind, plan.targetId),
+      commitLocked(plan.kind, plan.targetId, plan),
     );
   }
 
@@ -628,10 +635,17 @@ export function createController(deps) {
         }
       }
       if (!hcInfos.length) continue;
-      const resolved = await deps.resolveTerminals(m, hcInfos).catch(() => []);
+      let resolved;
+      try {
+        resolved = await deps.resolveTerminals(m, hcInfos);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(resolved)) continue;
       for (let i = 0; i < validEntries.length; i++) {
         const { pane, sig } = validEntries[i];
-        const res = resolved[i] || {};
+        const res = resolved[i];
+        if (!res) continue;
         const entry = {
           address: pane.terminal,
           host: hostKey(m),

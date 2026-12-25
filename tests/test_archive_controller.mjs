@@ -543,3 +543,28 @@ test("restoreArchive for kind=pane when original tab gone creates new tab in ori
     true,
   );
 });
+
+test("syncLiveCache does not memoize fallback shell when resolveTerminals rejects", async () => {
+  let shouldFail = true;
+  const h = makeHarness({
+    resolveTerminals: async (_m, infos) => {
+      if (shouldFail) throw new Error("transient remote failure");
+      return infos.map((inf) => ({
+        address: inf.address,
+        agent: inf.address === "t1" ? "opencode" : "shell",
+        session_id: inf.address === "t1" ? "ses_1" : null,
+        session_confidence: inf.address === "t1" ? "exact" : "none",
+        cwd: "/repo",
+      }));
+    },
+  });
+
+  await h.ctrl.syncLiveCache();
+  assert.equal(h.sharedMap.get("archive.live")?.t1, undefined);
+
+  shouldFail = false;
+  const live = await h.ctrl.syncLiveCache();
+  assert.equal(live.t1.agent, "opencode");
+  assert.equal(live.t1.session_id, "ses_1");
+});
+

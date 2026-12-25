@@ -5,6 +5,8 @@ Standalone stdlib-only script so it can run locally or be synced to remote SSH
 machines (`~/.config/herdr-app/archive/resolve.py`).
 """
 
+from __future__ import annotations
+
 from datetime import datetime
 import glob
 import json

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """herdr-archive — CLI for Herdr session archiving, restoration, and lifecycle state."""
 
+from __future__ import annotations
+
 import argparse
 from datetime import datetime
 import json

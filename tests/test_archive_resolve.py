@@ -309,6 +309,34 @@ class ArchiveResolveTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["session_id"], "ses_1")
 
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "macOS /usr/bin/python3 not present")
+    def test_macos_system_python39_compatibility(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        resolve_script = os.path.join(repo_root, "archive", "resolve.py")
+        cli_script = os.path.join(repo_root, "archive", "archive")
+        p1 = subprocess.run(
+            ["/usr/bin/python3", resolve_script],
+            input='[{"address":"t1","foreground":{"argv":["opencode"],"cwd":"/tmp","pid":1},"records":{"ses_39":{"app":"opencode","state":"idle"}},"status":{"app":"opencode","state":"idle"}}]',
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(json.loads(p1.stdout)[0]["session_id"], "ses_39")
+
+        db_file = os.path.join(self.home, "py39.db")
+        env = os.environ.copy()
+        env["HERDR_ARCHIVE_DB"] = db_file
+        p2 = subprocess.run(
+            ["/usr/bin/python3", cli_script, "bundle", "--json"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(json.loads(p2.stdout), {"archives": [], "lifecycle": []})
+
 
 if __name__ == "__main__":
     unittest.main()

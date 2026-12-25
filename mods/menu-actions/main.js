@@ -45,7 +45,8 @@ function paneItems(p, actionsList) {
   const term = all.find((t) => t.address === tg.terminal);
   const parent = term?.parent && all.find((t) => t.address === term.parent);
   const toProgram = term?.labels?.["herdr.right-click"] === "program";
-  const inTab = panes().some((pane) => pane.pane === tg.pane);
+  const targetPane = panes().find((pane) => pane.pane === tg.pane);
+  const inTab = Boolean(targetPane);
   const cwd = targetCwd(tg);
 
   const base = [
@@ -67,7 +68,25 @@ function paneItems(p, actionsList) {
     ...(parent
       ? [{ label: `收回到 ${parent.name || parent.address}`, cmd: "terminal.park", args: { terminal: term.address }, icon: "terminal" }]
       : []),
-    ...(inTab ? [{ label: "关闭窗格", cmd: "pane.close", args: { pane: tg.pane }, icon: "x", sep: true }] : []),
+    ...(inTab
+      ? [
+          {
+            label: "归档此窗格",
+            cmd: `archive.archive-pane-${tg.pane}`,
+            args: {},
+            icon: "archive",
+            sep: true,
+          },
+          {
+            label: "归档此标签页",
+            cmd: `archive.archive-tab-${targetPane.tab}`,
+            args: {},
+            icon: "archive",
+            hint: shortcut("archive.archive-tab"),
+          },
+          { label: "关闭窗格", cmd: "pane.close", args: { pane: tg.pane }, icon: "x", sep: true },
+        ]
+      : []),
   ];
 
   // Append relevant saved actions for one-click right-click execution

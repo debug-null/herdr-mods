@@ -181,6 +181,12 @@ function clock(ms) {
 const short = (path, homePath) =>
   path && homePath && path.startsWith(homePath) ? "~" + path.slice(homePath.length) : path ?? "";
 
+function notifySafe(cx) {
+  if (!cx) return;
+  const phase = typeof cx.phase === "function" ? cx.phase() : "event";
+  if (phase !== "render" && phase !== "layout") cx.notify();
+}
+
 function timeBucket(ms) {
   if (!ms) return "更早";
   const now = new Date();
@@ -249,17 +255,27 @@ export default class History extends View {
     });
     this.msgInput.on("focus", (_e, cx) => { this.msgTyping = true; cx.notify(); });
     this.msgInput.on("blur", (_e, cx) => { this.msgTyping = false; cx.notify(); });
-    this._jumpAt = 0;
+    this._jumpAt = Number(shared(JUMP_STORE)?.at) || 0;
 
-    if (checking()) return;
+    if (checking()) {
+      const { cwd } = location();
+      this.cwd = cwd;
+      this.root = cwd;
+      return;
+    }
 
+    this.syncRoot(cx);
     this.refresh(cx, { preferCache: true });
     this.refreshArchiveState(cx);
     cx.timer.every(BG_REFRESH_MS, (cx) => {
       this.refresh(cx, { background: true });
       this.refreshArchiveState(cx);
     });
-    cx.timer.every(400, (cx) => this.consumeJump(cx));
+    cx.timer.every(350, (cx) => {
+      this.syncRoot(cx);
+      this.syncArchiveVersion(cx);
+      this.consumeJump(cx);
+    });
   }
 
   refreshArchiveState(cx) {
@@ -275,7 +291,7 @@ export default class History extends View {
         this.archives = Array.isArray(data.archives) ? data.archives : [];
         this.lifecycle = Array.isArray(data.lifecycle) ? data.lifecycle : [];
         this._visKey = null;
-        cx.notify();
+        notifySafe(cx);
       } catch {}
     });
   }
@@ -609,7 +625,7 @@ export default class History extends View {
 
     if (preferCache && this.applyCache(host)) {
       this._visKey = null;
-      cx.notify();
+      notifySafe(cx);
       background || this.refresh(cx, { background: true });
       return;
     }
@@ -622,7 +638,7 @@ export default class History extends View {
         if (!this.applyCache(host)) this.sessions = [];
         this.stale = true;
       }
-      cx.notify();
+      notifySafe(cx);
     }
 
     cx.spawn(async (cx) => {
@@ -661,7 +677,7 @@ export default class History extends View {
         if (gen === this._refreshGen) {
           this.loading = false;
           this.loadingLabel = null;
-          cx.notify();
+          notifySafe(cx);
         }
       }
     });
@@ -678,7 +694,7 @@ export default class History extends View {
 
     if (preferCache && this.applyCache("global")) {
       this._visKey = null;
-      cx.notify();
+      notifySafe(cx);
       background || this.refreshGlobal(cx, { background: true });
       return;
     }
@@ -692,7 +708,7 @@ export default class History extends View {
         this.sessions = merged;
         this.host = "global";
       }
-      cx.notify();
+      notifySafe(cx);
     }
 
     cx.spawn(async (cx) => {
@@ -718,7 +734,7 @@ export default class History extends View {
       this.stale = false;
       this.loading = false;
       this.loadingLabel = null;
-      cx.notify();
+      notifySafe(cx);
     });
   }
 
@@ -741,7 +757,7 @@ export default class History extends View {
           if (gen !== this._repoGen) return;
           this.repo = repo;
           this._visKey = null;
-          cx.notify();
+          notifySafe(cx);
         });
       }
 
@@ -1034,11 +1050,14 @@ export default class History extends View {
             v_flex()
               .flex_1()
               .min_w(0)
-              .gap(2)
+              .gap(3)
+              .child(div().w_full().text_size(12.5).font_medium().truncate().child(item.title))
               .child(
                 h_flex()
                   .gap(5)
                   .items_center()
+                  .text_size(10.5)
+                  .text_color(t.dim)
                   .child(
                     div()
                       .flex_none()
@@ -1048,7 +1067,7 @@ export default class History extends View {
                       .bg(t.raised)
                       .text_size(10)
                       .text_color(t.muted)
-                      .child(`已归档·${kindText}`),
+                      .child(kindText),
                   )
                   .child(
                     div()
@@ -1062,15 +1081,8 @@ export default class History extends View {
                       .text_color(badgeColor)
                       .child(item.confidenceBadge),
                   )
-                  .child(div().flex_1().min_w(0).text_size(12.5).font_medium().truncate().child(item.title)),
-              )
-              .child(
-                h_flex()
-                  .gap(6)
-                  .text_size(11)
-                  .text_color(t.dim)
                   .child(div().flex_none().child(ago(item.updated)))
-                  .child(div().flex_none().child(`· ${item.terminalCount} 终端`))
+                  .child(div().flex_none().child(`· ${item.terminalCount}端`))
                   .when(this.scope === "global" || item._host !== "local", (el) =>
                     el.child(div().flex_none().child(`· ${hostLabel(item._host)}`)),
                   )
@@ -1634,9 +1646,7 @@ export default class History extends View {
       }));
   }
 
-  render(cx) {
-    this.syncRoot(cx);
-    this.syncArchiveVersion(cx);
+  render() {
     const t = theme();
     return v_flex().id("history").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13).track_focus(this.handle)
