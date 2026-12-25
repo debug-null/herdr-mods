@@ -16,13 +16,6 @@ function find(node, id) {
   return null;
 }
 
-function exitBotsWorkspace() {
-  const ui = shared("bots.ui");
-  if (ui && ui.active) {
-    setShared("bots.ui", { ...ui, active: false, v: Date.now() });
-  }
-}
-
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
@@ -47,16 +40,6 @@ const FALLBACK = 60000;
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
-
-function isHiddenBotSpace(s) {
-  if (!s) return false;
-  if (s.name === "__herdr_bots__") return true;
-  const botSpaces = shared("bots.spaces");
-  if (botSpaces && typeof botSpaces === "object") {
-    return Object.values(botSpaces).includes(s.id);
-  }
-  return false;
-}
 
 // High-priority real project icons: custom .herdr/icon first, then SVG/PNG, then .ico (converted via sips)
 const ICON_RELS = [
@@ -383,7 +366,7 @@ export default class Spaces extends View {
       }
       this.ordering.machines = [...moved];
     }
-    return out.filter(r => this.shown.has(r.w.id) && !isHiddenBotSpace(r.w));
+    return out.filter(r => this.shown.has(r.w.id));
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -635,7 +618,6 @@ export default class Spaces extends View {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) {
-          exitBotsWorkspace();
           run("space.select", { id: w.id });
         }
         cx.notify();
@@ -664,7 +646,6 @@ export default class Spaces extends View {
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => {
-        exitBotsWorkspace();
         run("space.select", { id: w.id });
       })
       .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))

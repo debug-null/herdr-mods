@@ -1,18 +1,7 @@
-// Filter background `herdr.bot` terminals out of the Agents sidebar panel.
+// Bot terminals are REAL Herdr agents since the terminal-native rework:
+// a Bot owns a space, a topic owns a tab, and the agent runs in that tab.
+// The Agents panel therefore shows them like any other agent.
 
-export function filterNonBotAgents(agentList = [], terminalList = [], botSpaces = null) {
-  const botAddrs = new Set(
-    (terminalList || [])
-      .filter((t) => Boolean(t?.labels?.["herdr.bot"]))
-      .map((t) => t.address),
-  );
-  const hiddenSpaceIds = new Set(
-    botSpaces && typeof botSpaces === "object" ? Object.values(botSpaces) : [],
-  );
-  return (agentList || []).filter(
-    (a) =>
-      !botAddrs.has(a.address) &&
-      a.space_name !== "__herdr_bots__" &&
-      !hiddenSpaceIds.has(a.space),
-  );
+export function filterNonBotAgents(agentList = []) {
+  return agentList || [];
 }

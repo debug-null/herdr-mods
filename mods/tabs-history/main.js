@@ -259,16 +259,8 @@ export default class Tabs extends View {
     if (this.moreMenu) return this.renderMoreMenu(t);
 
     const space = spaces().find((p) => p.active);
-    const botTabs = new Set(
-      terminals()
-        .filter((x) => x.labels?.["herdr.bot"] && x.labels?.["herdr.tab"])
-        .flatMap((x) => {
-          const tb = x.labels["herdr.tab"];
-          const m = x.address?.includes("/") ? x.address.split("/")[0] : null;
-          return m ? [tb, `${m}/${tb}`] : [tb];
-        }),
-    );
-    const shown = (space?.tabs ?? []).filter((tab) => !botTabs.has(tab.id));
+    // Bot topics are REAL tabs in the Bot's own space: show them like any other.
+    const shown = space?.tabs ?? [];
     const cwd = activeCwd(space);
     const loc = activeLocation(space);
     const stop = (_e, cx) => cx.stop_propagation();

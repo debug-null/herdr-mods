@@ -18,10 +18,12 @@ import {
   props,
   run,
   setShared,
+  settings,
   shared,
   spaces,
   terminals,
   theme,
+  writeTextFile,
 } from "herdr";
 import {
   BOTS_PREV_PANEL_KEY,
@@ -38,6 +40,7 @@ import {
   mascotPath,
   normalizeBotUi,
 } from "./helpers.js";
+import { createBotRuntime, findBotTerminal } from "./runtime.js";
 
 const BOT_CLI = () => `${appHome()}/bots/bot`;
 
@@ -231,6 +234,24 @@ export default class BotsShelfView extends View {
 
     if (checking()) return;
 
+    this.runtime = createBotRuntime({
+      run,
+      exec,
+      hc,
+      terminals,
+      spaces,
+      agents,
+      appHome,
+      writeTextFile,
+    });
+
+    this.quickInput = InputState.new({ placeholder: "给 Bot 发消息…" });
+    this.quickInput.on("submit", (_e, cx) => {
+      cx.stop_propagation();
+      this.sendQuickMessage(cx);
+    });
+    this.sendingQuick = false;
+
     this.loadBundle(cx, false);
     cx.timer.every(600, (cx) => {
       const ver = shared(BOTS_VERSION_KEY) || 0;
@@ -302,7 +323,7 @@ export default class BotsShelfView extends View {
       soulEdit: sameBot ? cur.soulEdit : false,
       surface: sameBot ? cur.surface : "chat",
       rightOpen: sameBot ? cur.rightOpen !== false : true,
-      spaceId: spaces().find((s) => s.active)?.id ?? null,
+      spaceId: sameBot ? cur.spaceId : null,
       v: Date.now(),
     };
     this.expandedIds.add(botId);
@@ -316,20 +337,104 @@ export default class BotsShelfView extends View {
     setShared(BOTS_UI_KEY, next);
     this._lastUiV = next.v;
     this._lastLayoutKey = `${next.active ? 1 : 0}|${next.rightOpen !== false ? 1 : 0}`;
-    this.applyLayout(next, true);
     this.syncShelfHeight();
-    if (bot && targetChat && targetChat !== bot.active_chat_id) {
-      cx?.spawn(async (cx) => {
-        try {
-          await runBotCli(["chat-select", bot.id, targetChat, "--json"]);
-          setShared(BOTS_VERSION_KEY, Date.now());
-          cx.notify();
-        } catch (e) {
-          notify({ title: "切换话题失败", body: String(e?.message || e), level: "error", timeout: 3200 });
-        }
-      });
-    }
+    this.activateBotChat(bot, next.chatId, cx);
     if (cx) cx.notify();
+  }
+
+  /**
+   * Show a chat as a REAL Herdr terminal: the bot owns a space, the chat owns a
+   * tab in it, and the agent runs in that tab's terminal.
+   */
+  activateBotChat(bot, chatId, cx) {
+    if (!bot) return;
+    const chat =
+      (bot.chats || []).find((c) => c.id === chatId) ||
+      (bot.chats || []).find((c) => c.id === bot.active_chat_id) ||
+      (bot.chats || [])[0];
+    if (!chat) {
+      notify({
+        title: `${bot.name} 还没有可用话题`,
+        body: "请先在右侧面板新建一个话题",
+        level: "warn",
+        timeout: 3000,
+      });
+      return;
+    }
+    cx?.spawn(async (cx) => {
+      try {
+        const made = await this.runtime.activateChat({ bot, chat });
+        const cur = this.getUi();
+        const patched = this.setUi({
+          chatId: chat.id,
+          spaceId: made.spaceId || cur.spaceId,
+        });
+        this._lastUiV = patched.v;
+        this._lastLayoutKey = `1|${patched.rightOpen !== false ? 1 : 0}`;
+        this.applyLayout(patched, true);
+        setShared(BOTS_VERSION_KEY, Date.now());
+        this.loadBundle(cx, false);
+        this.syncPeers(cx);
+      } catch (e) {
+        notify({
+          title: "启动 Bot 终端失败",
+          body: String(e?.message || e),
+          level: "error",
+          timeout: 5000,
+        });
+      }
+      cx.notify();
+    });
+  }
+
+  /** Herdr's own message passing: `hc send` into the bot's live terminal. */
+  sendQuickMessage(cx) {
+    const text = (this.quickInput?.value() || "").trim();
+    if (!text) return;
+    const ui = this.getUi();
+    const bot = this.bots.find((b) => b.id === ui.botId);
+    if (!bot) {
+      notify({ title: "请先选择一个 Bot", level: "info", timeout: 2200 });
+      return;
+    }
+    const chat =
+      (bot.chats || []).find((c) => c.id === ui.chatId) ||
+      (bot.chats || []).find((c) => c.id === bot.active_chat_id) ||
+      (bot.chats || [])[0];
+    if (!chat) return;
+    this.sendingQuick = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.runtime.sendToChat({ bot, chat, text });
+        this.quickInput.set_value("");
+        notify({
+          title: `已发送给 ${bot.name}`,
+          body: text.length > 40 ? `${text.slice(0, 40)}…` : text,
+          level: "success",
+          timeout: 2400,
+        });
+      } catch (e) {
+        notify({
+          title: "发送失败",
+          body: String(e?.message || e),
+          level: "error",
+          timeout: 5000,
+        });
+      }
+      this.sendingQuick = false;
+      cx.notify();
+    });
+  }
+
+  /** Refresh every bot's PEERS.md so agents can message each other. */
+  syncPeers(cx) {
+    if (!this.bots?.length) return;
+    cx.spawn(async () => {
+      try {
+        await this.runtime.syncPeers(this.bots);
+      } catch {}
+    });
   }
 
   exitBot(cx) {
@@ -350,10 +455,77 @@ export default class BotsShelfView extends View {
     }
   }
 
+  /** Quick-send box: sends through Herdr's own `hc send` into the bot terminal. */
+  renderQuickSend(t, ui) {
+    const bot = this.bots.find((b) => b.id === ui?.botId);
+    if (!bot) return null;
+    const live = findBotTerminal(terminals(), bot.id, ui.chatId);
+    const addr = live?.address || null;
+    return h_flex()
+      .id("bots-quick-send")
+      .flex_none()
+      .px(8)
+      .pb(6)
+      .pt(2)
+      .gap(6)
+      .items_center()
+      .border_t(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .h(26)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .rounded(7)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.raised)
+          .child(
+            svg("mods/bots/icons/terminal.svg")
+              .size(12)
+              .flex_none()
+              .text_color(addr ? t.accent : t.dim),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .child(
+                Input.new(this.quickInput).w_full().text_size(11.5),
+              ),
+          ),
+      )
+      .child(
+        div()
+          .id("bots-quick-send-btn")
+          .size(26)
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .bg(t.solid)
+          .text_color(t.solid_foreground)
+          .cursor_pointer()
+          .hover((s) => s.opacity(0.88))
+          .tooltip(`通过 hc send 发送到 ${bot.name} 的真实终端`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.sendQuickMessage(cx);
+          })
+          .child(svg("mods/bots/icons/arrow-up.svg").size(12)),
+      );
+  }
+
   applyLayout(ui, _force = false) {
     if (checking()) return;
     const norm = normalizeBotUi(ui);
-    if (norm.active) {
+    // The bot's terminal lives in the normal terminal surface: never hide it.
+    const botSpaceActive = this.isBotSpaceActive(norm);
+    if (botSpaceActive) {
       if (!this._prevPanel) {
         const panel = findNode(layout(), "panel");
         const pbody = findNode(layout(), "panel-body");
@@ -366,10 +538,6 @@ export default class BotsShelfView extends View {
           setShared(BOTS_PREV_PANEL_KEY, this._prevPanel);
         }
       }
-      this.ensureHiddenNode("main", true);
-      this.ensureHiddenNode("bot-workspace", false);
-      this.ensureHiddenNode("tabs", true);
-      this.ensureHiddenNode("bot-topbar", false);
       const pbody = findNode(layout(), "panel-body");
       if (pbody && pbody.active !== "bot-inspector") {
         run("layout.select", { stack: "panel-body", child: "bot-inspector" });
@@ -385,10 +553,6 @@ export default class BotsShelfView extends View {
         }
       }
     } else {
-      this.ensureHiddenNode("bot-workspace", true);
-      this.ensureHiddenNode("main", false);
-      this.ensureHiddenNode("bot-topbar", true);
-      this.ensureHiddenNode("tabs", false);
       if (this._prevPanel) {
         const prev = this._prevPanel;
         const panel = findNode(layout(), "panel");
@@ -418,21 +582,24 @@ export default class BotsShelfView extends View {
     }
   }
 
+  /** True when the shown space is the selected bot's own space. */
+  isBotSpaceActive(ui) {
+    if (!ui?.active || !ui?.botId || !ui?.spaceId) return false;
+    const activeSpace = spaces().find((s) => s.active)?.id ?? null;
+    if (!activeSpace) return false;
+    if (activeSpace === ui.spaceId) return true;
+    // Remote ids are shown as `<machine>/<id>`; the bot may store the local id.
+    const local = activeSpace.includes("/") ? activeSpace.split("/").slice(1).join("/") : activeSpace;
+    return local === ui.spaceId;
+  }
+
   tickLayout(cx) {
     const ui = this.getUi();
-    const key = `${ui.active ? 1 : 0}|${ui.rightOpen !== false ? 1 : 0}`;
+    const botSpaceActive = this.isBotSpaceActive(ui);
+    const key = `${botSpaceActive ? 1 : 0}|${ui.rightOpen !== false ? 1 : 0}`;
     if (key !== this._lastLayoutKey) {
       this._lastLayoutKey = key;
       this.applyLayout(ui, true);
-    }
-    const activeSpace = spaces().find((s) => s.active)?.id ?? null;
-    if (ui.active && ui.spaceId && activeSpace && activeSpace !== ui.spaceId) {
-      const next = this.setUi({ active: false });
-      this._lastUiV = next.v;
-      this._lastLayoutKey = `0|1`;
-      this.applyLayout(next, true);
-      cx.notify();
-      return;
     }
     if (ui.active && ui.botId) {
       const bot = this.bots.find((b) => b.id === ui.botId);
@@ -457,6 +624,10 @@ export default class BotsShelfView extends View {
     if (cmd === "bump") {
       setShared(BOTS_VERSION_KEY, Date.now());
       this.loadBundle(cx, false);
+    } else if (cmd === "activate") {
+      const ui = this.getUi();
+      const bot = this.bots.find((b) => b.id === ui.botId);
+      if (bot) this.activateBotChat(bot, ui.chatId, cx);
     } else if (cmd === "new") {
       this.openCreateModal();
     } else if (cmd === "import") {
@@ -1560,6 +1731,23 @@ export default class BotsShelfView extends View {
                     .text_color(state.status === "offline" ? t.dim : t.muted)
                     .child(state.machine),
                 ),
+              )
+              .when(Boolean(state.terminalAddr), (el) =>
+                el.child(
+                  div()
+                    .flex_none()
+                    .px(5)
+                    .py(0.5)
+                    .rounded(4)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .font_family(settings().font_family ?? "JetBrains Mono")
+                    .text_size(9.5)
+                    .text_color(t.dim)
+                    .tooltip("该 Bot 的真实 Herdr 终端地址")
+                    .child(state.terminalAddr),
+                ),
               ),
           )
           .child(
@@ -1859,6 +2047,9 @@ export default class BotsShelfView extends View {
             .overflow_y_scrollbar()
             .children(arranged.map((item) => this.renderBotRow(item, t, ui))),
         ),
+      )
+      .when(this.shelfOpen && arranged.length > 0, (el) =>
+        el.child(this.renderQuickSend(t, ui)),
       );
   }
 }

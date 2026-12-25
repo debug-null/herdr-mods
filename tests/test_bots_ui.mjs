@@ -12,21 +12,14 @@ import {
   CONNECTOR_CATALOG,
   appendMemoryFact,
   connectorMeta,
-  formatToolSummaryChip,
-  groupMessagesWithDayDividers,
   mascotPath as chatMascotPath,
   parseMemoryFacts,
-  reconcilePendingMessages,
   removeMemoryFactByIndex,
 } from "../mods/bot-chat/helpers.js";
-import {
-  buildBotHcRunArgs,
-  cleanupChatTerminals,
-  createBotRuntime,
-} from "../mods/bot-chat/runtime.js";
 import { filterNonBotAgents } from "../mods/agents/helpers.js";
 import {
   buildPeersMarkdown,
+  createBotRuntime,
   findBotTerminal,
   planBotActivation,
 } from "../mods/bots/runtime.js";
@@ -195,171 +188,17 @@ test("arrangeSidebarBots ranks urgent bots first, and freezes row order while po
   );
 });
 
-test("reconcilePendingMessages deduplicates optimistic bubble once transcript user turn lands", () => {
-  const baseTranscript = [
-    { id: "m1", role: "user", text: "第一句", tools: [], time: 1000 },
-    { id: "m2", role: "assistant", text: "回答一", tools: [], time: 2000 },
-  ];
-  const pending = [
-    { id: "p1", text: "帮我检查日志", sentAt: 3000, baseUserCount: 1 },
-    { id: "p2", text: "顺便看下配置", sentAt: 3500, baseUserCount: 1 },
-  ];
-
-  // Before transcript updates: both pending messages appear at the tail
-  const step1 = reconcilePendingMessages(baseTranscript, pending, 4000);
-  assert.equal(step1.merged.length, 4);
-  assert.equal(step1.remainingPending.length, 2);
-  assert.equal(step1.merged[2].pending, true);
-
-  // First pending message lands in transcript -> p1 is removed, p2 stays pending!
-  const nextTranscript = [
-    ...baseTranscript,
-    { id: "m3", role: "user", text: "帮我检查日志", tools: [], time: 3200 },
-  ];
-  const step2 = reconcilePendingMessages(nextTranscript, step1.remainingPending, 4500);
-  assert.equal(step2.merged.length, 4);
-  assert.equal(step2.remainingPending.length, 1);
-  assert.equal(step2.remainingPending[0].id, "p2");
-});
-
-test("formatToolSummaryChip and groupMessagesWithDayDividers format clean UI structures", () => {
-  const chip = formatToolSummaryChip([
-    { name: "Read", detail: "a.js" },
-    { name: "Read", detail: "b.js" },
-    { name: "Grep", detail: "foo" },
-    { name: "Bash", detail: "npm test" },
-    { name: "Edit", detail: "c.js" },
-  ]);
-  assert.equal(chip, "已调用 5 个工具 · Read, Grep, Bash…");
-
-  const grouped = groupMessagesWithDayDividers(
-    [
-      { id: "m1", role: "user", text: "昨天的问题", time: NOW - 86400_000 },
-      { id: "m2", role: "assistant", text: "今天的回答", time: NOW - 1000 },
-    ],
-    NOW,
-  );
-  assert.equal(grouped.filter((g) => g.kind === "day").length, 2);
-  assert.equal(grouped.filter((g) => g.kind === "msg").length, 2);
-});
-
-test("buildBotHcRunArgs constructs hidden cross-machine hc run invocation with herdr.bot labels", () => {
-  const args = buildBotHcRunArgs({
-    machine: "mac-mini",
-    terminalName: "bot-chief-home",
-    cwd: "/Users/pseudo/.config/herdr-app/bots/chief",
-    botId: "chief",
-    chatId: "home-chief",
-    hiddenSpaceLocal: "sp_hidden_bots",
-    launchArgv: ["opencode", "--session", "ses_123"],
-  });
-
-  assert.ok(args.includes("--on"));
-  assert.equal(args[args.indexOf("--on") + 1], "mac-mini");
-  assert.ok(args.includes("herdr.bot=chief"));
-  assert.ok(args.includes("herdr.bot_chat=home-chief"));
-  assert.ok(args.includes("herdr.space=sp_hidden_bots"));
-  assert.ok(args.includes("--no-parent"));
-  assert.ok(args.includes("--keep"));
-});
-
-test("filterNonBotAgents hides herdr.bot terminals and __herdr_bots__ space from Agents panel", () => {
-  const terminals = [
-    { address: "t1", state: "live", labels: {} },
-    { address: "t_bot", state: "live", labels: { "herdr.bot": "chief" } },
-  ];
+test("filterNonBotAgents keeps bot agents visible: they are real Herdr agents now", () => {
   const agents = [
     { address: "t1", space_name: "herdr-mods", status: "working" },
-    { address: "t_bot", space_name: "__herdr_bots__", status: "idle" },
-    { address: "t_orphan_bot", space_name: "__herdr_bots__", status: "idle" },
+    { address: "t_bot", space_name: "幕僚长", status: "idle" },
   ];
-  const visible = filterNonBotAgents(agents, terminals);
+  const visible = filterNonBotAgents(agents);
   assert.deepEqual(
     visible.map((a) => a.address),
-    ["t1"],
+    ["t1", "t_bot"],
   );
 });
-
-test("sendTurn re-syncs remote persona files even when remote terminal is already live, and commits diff only after hc send succeeds", async () => {
-  const calls = [];
-  const rt = createBotRuntime({
-    appHome: () => "/mock/app",
-    machines: () => [{ name: "mac-mini", layout: "ready" }],
-    spaces: () => [],
-    terminals: () => [
-      {
-        address: "mac-mini/t9",
-        state: "live",
-        labels: { "herdr.bot": "guard", "herdr.bot_chat": "home-guard" },
-      },
-    ],
-    agents: () => [],
-    shared: () => ({ "mac-mini": "sha_ok" }),
-    setShared: () => {},
-    run: () => {},
-    sleep: async () => {},
-    exec: async (_bin, argv, opts) => {
-      const cmd = argv[1] || "";
-      calls.push({ kind: "exec", on: opts?.on || null, cmd });
-      if (cmd.includes("prepare-send")) {
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            bot: { id: "guard", machine: "mac-mini", agent: "devin" },
-            chat: { id: "home-guard", terminal_name: "bot-guard-home", agent: "devin" },
-            bot_home: "/mock/app/bots/guard",
-            launch_argv: ["devin"],
-            payload: "[系统参考]...\n\n你好",
-            persona_updated: true,
-            persona_shas: { soul_sha: "s2", memory_sha: "m2" },
-          }),
-        };
-      }
-      if (cmd.includes("shasum")) return { code: 0, stdout: "sha_ok\n" };
-      if (cmd.includes("remote-sync-payload")) {
-        return { code: 0, stdout: JSON.stringify({ bot_id: "guard", root_files: {}, files: {} }) };
-      }
-      if (cmd.includes("write-home")) {
-        return { code: 0, stdout: JSON.stringify({ home: "/remote/bots/guard" }) };
-      }
-      if (cmd.includes("commit-persona-diff")) {
-        return { code: 0, stdout: JSON.stringify({ ok: true }) };
-      }
-      return { code: 0, stdout: "{}" };
-    },
-    hc: async (argv) => {
-      calls.push({ kind: "hc", argv });
-      return { code: 0, stdout: "{}" };
-    },
-  });
-
-  await rt.sendTurn("guard", "home-guard", "你好");
-  const writeHomeIdx = calls.findIndex((c) => c.on === "mac-mini" && c.cmd.includes("write-home"));
-  const hcSendIdx = calls.findIndex((c) => c.kind === "hc" && c.argv[0] === "send");
-  const commitIdx = calls.findIndex((c) => c.kind === "exec" && c.cmd.includes("commit-persona-diff"));
-  assert.ok(writeHomeIdx >= 0, "must sync updated persona files to mac-mini even when terminal is already live");
-  assert.ok(hcSendIdx > writeHomeIdx, "must sync remote home before sending turn");
-  assert.ok(commitIdx > hcSendIdx, "must commit persona diff only AFTER hc send succeeds");
-
-  // Also verify cleanupChatTerminals kills & removes archived topic chat's live terminal
-  const killed = [];
-  await cleanupChatTerminals(
-    "guard",
-    "ch-guard-topic1",
-    [
-      { address: "mac-mini/t9", state: "live", labels: { "herdr.bot": "guard", "herdr.bot_chat": "home-guard" } },
-      { address: "mac-mini/t10", state: "live", labels: { "herdr.bot": "guard", "herdr.bot_chat": "ch-guard-topic1" } },
-    ],
-    async (argv) => {
-      killed.push(argv.join(" "));
-      return { code: 0 };
-    },
-  );
-  assert.deepEqual(killed, ["kill mac-mini/t10", "rm mac-mini/t10"]);
-});
-
-
-
 
 test("findBotTerminal matches live terminals by herdr.bot label and prefers the exact chat", () => {
   const terminals = [
@@ -448,4 +287,101 @@ test("buildPeersMarkdown lists peer bots with their live terminal addresses", ()
   assert.match(md, /离线者 \(idle\) — 未启动/);
   assert.doesNotMatch(md, /幕僚长 \(chief\)/);
   assert.match(md, /hc send <终端地址>/);
+});
+
+test("createBotRuntime creates a real space+tab, labels it and sends through hc send", async () => {
+  const calls = [];
+  const written = new Map();
+  const rt = createBotRuntime({
+    appHome: () => "/mock/app",
+    terminals: () => [],
+    spaces: () => [],
+    agents: () => [],
+    run: (name, args) => calls.push({ kind: "run", name, args }),
+    writeTextFile: async (path, body) => written.set(path, body),
+    exec: async (bin, argv) => {
+      const cmd = argv.join(" ");
+      calls.push({ kind: "exec", cmd });
+      if (cmd.includes("launch")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            bot_id: "chief",
+            chat_id: "home-chief",
+            home: "/mock/app/bots/chief",
+            agent: "opencode",
+            machine: null,
+            argv: ["opencode"],
+          }),
+        };
+      }
+      if (cmd.includes("space.new")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ space: "sp9", tab: "tb9", terminal: "t9" }),
+        };
+      }
+      if (cmd.includes("bind")) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }) };
+      }
+      return { code: 0, stdout: "{}" };
+    },
+    hc: async (argv) => {
+      calls.push({ kind: "hc", argv });
+      return { code: 0, stdout: "{}" };
+    },
+  });
+
+  const bot = { id: "chief", name: "幕僚长", machine: null };
+  const chat = { id: "home-chief", title: "主对话", space_id: null, tab_id: null };
+
+  const made = await rt.ensureChatTerminal({ bot, chat });
+  assert.equal(made.address, "t9");
+  assert.equal(made.spaceId, "sp9");
+  assert.equal(made.tabId, "tb9");
+
+  const spaceNew = calls.find((c) => c.kind === "exec" && c.cmd.includes("space.new"));
+  assert.ok(spaceNew, "must create a real Herdr space");
+  assert.match(spaceNew.cmd, /--name/);
+  assert.match(spaceNew.cmd, /--folder/);
+  assert.match(spaceNew.cmd, /--argv/);
+
+  const label = calls.find((c) => c.kind === "hc" && c.argv[0] === "label");
+  assert.ok(label, "must label the terminal so it can be found again");
+  assert.ok(label.argv.includes("herdr.bot=chief"));
+  assert.ok(label.argv.includes("herdr.bot_chat=home-chief"));
+
+  const bind = calls.find((c) => c.kind === "exec" && c.cmd.includes("bind"));
+  assert.ok(bind, "must persist the space/tab/terminal binding");
+
+  await rt.sendToTerminal("t9", "在吗");
+  const sent = calls.find((c) => c.kind === "hc" && c.argv[0] === "send");
+  assert.ok(sent);
+  assert.deepEqual(sent.argv, ["send", "t9", "在吗"]);
+});
+
+test("createBotRuntime writes a PEERS.md so bots can message each other", async () => {
+  const written = new Map();
+  const rt = createBotRuntime({
+    appHome: () => "/mock/app",
+    terminals: () => [
+      { address: "t7b", state: "live", labels: { "herdr.bot": "codebridge" } },
+    ],
+    spaces: () => [],
+    agents: () => [],
+    run: () => {},
+    writeTextFile: async (path, body) => written.set(path, body),
+    exec: async () => ({ code: 0, stdout: "{}" }),
+    hc: async () => ({ code: 0, stdout: "{}" }),
+  });
+
+  await rt.syncPeers([
+    { id: "chief", name: "幕僚长", machine: null },
+    { id: "codebridge", name: "天问", machine: null },
+  ]);
+
+  const body = written.get("/mock/app/bots/chief/PEERS.md");
+  assert.ok(body, "must write PEERS.md into the bot home");
+  assert.match(body, /天问 \(codebridge\) — 终端 t7b/);
+  assert.match(body, /hc send <终端地址>/);
 });

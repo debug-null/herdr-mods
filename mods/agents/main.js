@@ -226,7 +226,7 @@ export default class Agents extends View {
     const collapsed = narrow();
     const sort = sortOf();
     const all = terminals();
-    let list = filterNonBotAgents(agents(), all, shared("bots.spaces"));
+    let list = filterNonBotAgents(agents());
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     this.migratePins(all);
     const shown = focused()?.agent;

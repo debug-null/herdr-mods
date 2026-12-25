@@ -805,8 +805,17 @@ test("syncLiveCache auto-archives immediately when agent exits back to zsh (/exi
   assert.equal(h.state.archivesDb.size, 1, "must not double-archive when closing leftover zsh");
 });
 
-test("syncLiveCache completely ignores background herdr.bot terminals both while live and on exit", async () => {
+test("syncLiveCache tracks bot terminals like real work: they live in a real tab", async () => {
   const h = makeHarness();
+  h.state.spaces.push({
+    id: "sp_bots",
+    name: "幕僚长",
+    named: true,
+    folder: "/mock/bots/chief",
+    machine: null,
+    active: false,
+    tabs: [{ id: "tb_bots", index: 1, name: "主对话", named: true, active: true }],
+  });
   h.state.terminals.push({
     address: "t_bot",
     state: "live",
@@ -842,13 +851,14 @@ test("syncLiveCache completely ignores background herdr.bot terminals both while
   };
 
   const live = await h.ctrl.syncLiveCache();
-  assert.equal(live.t_bot, undefined, "herdr.bot terminal must not pollute archive.live");
+  assert.ok(live.t_bot, "a bot terminal lives in a real tab and must be tracked");
+  assert.equal(live.t_bot.agent, "opencode");
 
-  // Bot terminal restarts / exits -> must NOT be reaped into user's Archive Shelf!
+  // The agent exits -> its pane is closed and the work is archived like any other.
   h.state.terminals.find((t) => t.address === "t_bot").state = "finished";
   h.state.panes = h.state.panes.filter((p) => p.terminal !== "t_bot");
   await h.ctrl.syncLiveCache();
-  assert.equal(h.state.archivesDb.size, 0, "herdr.bot terminal exit must never enter user's Archive Shelf");
+  assert.equal(h.state.archivesDb.size, 1, "bot work is real work and belongs in the Archive Shelf");
 });
 
 
