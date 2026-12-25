@@ -16,6 +16,7 @@ import {
   notify,
   openOverlay,
   props,
+  readTextFile,
   run,
   setShared,
   settings,
@@ -242,6 +243,7 @@ export default class BotsShelfView extends View {
       spaces,
       agents,
       appHome,
+      readTextFile,
       writeTextFile,
     });
 
@@ -263,7 +265,10 @@ export default class BotsShelfView extends View {
       }
     });
     cx.timer.every(140, (cx) => this.tickLayout(cx));
-    cx.timer.every(15000, (cx) => this.loadBundle(cx, false));
+    cx.timer.every(15000, (cx) => {
+      this.loadBundle(cx, false);
+      this.syncPeers(cx);
+    });
 
     cx.spawn(async () => {
       for (;;) {
@@ -695,6 +700,17 @@ export default class BotsShelfView extends View {
       this._lastUiV = next.v;
       this._lastLayoutKey = "1|1";
       cx.notify();
+    } else if (cmd.startsWith("send:")) {
+      const text = cmd.slice(5).trim();
+      if (!text) return;
+      this.quickInput.set_value(text);
+      this.sendQuickMessage(cx);
+    } else if (cmd.startsWith("topic:")) {
+      const chatId = cmd.slice(6).trim();
+      const ui = this.getUi();
+      if (!chatId) return;
+      const bot = this.bots.find((b) => b.id === ui.botId) || this.bots[0];
+      if (bot) this.selectBot(bot.id, chatId, cx);
     } else if (cmd.startsWith("chat-")) {
       this.selectBot(cmd.slice("chat-".length), null, cx);
     }
@@ -748,11 +764,13 @@ export default class BotsShelfView extends View {
     const node = findNode(layout(), SHELF_NODE_ID);
     if (!node) return;
     const subRows = countExpandedSubRows(this.bots, this.expandedIds);
+    const ui = this.getUi();
     const wantPx = computeBotsShelfPx({
       open: this.shelfOpen,
       count: this.bots.length,
       subRows,
       collapsedRail: isSidebarNarrow(),
+      quickSend: Boolean(ui.active && ui.botId),
     });
     if (this._lastPx !== wantPx && node.size?.px !== wantPx) {
       this._lastPx = wantPx;

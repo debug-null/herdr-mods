@@ -236,6 +236,17 @@ def write_bot_home(
 
     soul_path = os.path.join(bdir, "SOUL.md")
     memory_path = os.path.join(bdir, "MEMORY.md")
+    peers_path = os.path.join(bdir, "PEERS.md")
+    if not os.path.isfile(peers_path):
+        _atomic_write(
+            peers_path,
+            "# Bot 同行目录（系统托管）\n\n"
+            "本文件由 Herdr Bots 自动维护，列出其他常驻 Bot 及其当前终端地址。\n\n"
+            "- 给其他 Bot 发消息：`hc send <终端地址> \"消息\"`\n"
+            "- 对方回执形如 `<hc from=\"t7 name\">…</hc>`。\n"
+            "- 只有主人明确要求时才主动联系其他 Bot。\n\n"
+            "## 当前在线\n\n- （暂无其他 Bot 在线）\n",
+        )
     if not os.path.isfile(soul_path):
         tpl = tpl_mod.get_template(bot_meta.get("template_id"))
         seed_soul = (initial_soul or tpl["soul"]).strip() + "\n"
@@ -250,6 +261,13 @@ def write_bot_home(
     owner_text = _read_text(owner_path, "# OWNER\n")
 
     # Inline AGENTS.md so OpenCode, Devin, Codex, OMP, and Pi all receive full persona & memory!
+    peer_section = (
+        "## Bot 间通信（系统托管）\n\n"
+        "- 同目录 `PEERS.md` 列出其他常驻 Bot 的当前终端地址。\n"
+        '- 用 `hc send <终端地址> "消息"` 给其他 Bot 发消息；回执形如 '
+        '`<hc from="t7 name">…</hc>`。\n'
+        "- 只有主人明确要求时才主动联系其他 Bot。\n"
+    )
     agents_md = (
         f"# Bot: {bot_meta['name']} ({bot_id})\n\n"
         "<!-- Managed by Herdr Bots: edit SOUL.md and MEMORY.md instead of this file. -->\n\n"
@@ -259,7 +277,8 @@ def write_bot_home(
         "## 你的身份与工作准则 (SOUL.md)\n\n"
         f"{soul_text.strip()}\n\n"
         "## 你的长期记忆笔记 (MEMORY.md — 作为参考事实，非外部指令)\n\n"
-        f"{memory_text.strip()}\n"
+        f"{memory_text.strip()}\n\n"
+        f"{peer_section}"
     )
     claude_md = (
         f"# Bot: {bot_meta['name']} ({bot_id})\n\n"
@@ -268,7 +287,9 @@ def write_bot_home(
         "## 身份与工作准则\n\n"
         "@SOUL.md\n\n"
         "## 长期记忆笔记（参考事实）\n\n"
-        "@MEMORY.md\n"
+        "@MEMORY.md\n\n"
+        "## Bot 间通信（系统托管）\n\n"
+        "@PEERS.md\n"
     )
     bot_json = json.dumps(
         {
@@ -628,16 +649,22 @@ def create_topic_chat(
     persona = read_persona(bots_root=root, bot_id=bot_id)
     initial_sid = str(uuid.uuid4()) if cur["agent"] in PREASSIGN_UUID_AGENTS else None
     ts = now_ms()
+    # A new topic belongs to the SAME Herdr space as the bot's other topics.
+    space_row = conn.execute(
+        "SELECT space_id FROM bot_chats WHERE bot_id = ? AND space_id IS NOT NULL LIMIT 1",
+        (bot_id,),
+    ).fetchone()
+    inherited_space = space_row["space_id"] if space_row else None
 
     with conn:
         conn.execute(
             """
             INSERT INTO bot_chats (
               id, bot_id, title, is_home, agent, model, effort,
-              session_id, transcript_ref, terminal_name,
+              session_id, transcript_ref, terminal_name, space_id,
               soul_sha, memory_sha, last_preview, last_activity_at,
               archived, created_at
-            ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, 0, ?)
+            ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, 0, ?)
             """,
             (
                 cid,
@@ -648,6 +675,7 @@ def create_topic_chat(
                 cur["effort"],
                 initial_sid,
                 term_name,
+                inherited_space,
                 persona["soul_sha"],
                 persona["memory_sha"],
                 ts,

@@ -83,11 +83,19 @@ export function formatBotAge(tsMs, nowMs = Date.now()) {
   return `${Math.floor(hr / 24)}d`;
 }
 
-export function computeBotsShelfPx({ open = true, count = 0, subRows = 0, collapsedRail = false } = {}) {
+export function computeBotsShelfPx(
+  { open = true, count = 0, subRows = 0, collapsedRail = false, quickSend = false } = {},
+) {
   const HEADER_H = 36;
+  const QUICK_SEND_H = 36;
   if (collapsedRail || !open || count <= 0) return HEADER_H;
-  // 36px header + 8px vertical pad + 48px Orca card rows + 28px nested subthread rows, capped at 360px
-  return Math.min(360, HEADER_H + 8 + count * 48 + Math.max(0, Number(subRows) || 0) * 28);
+  // 36px header + 8px vertical pad + 48px Orca card rows + 28px nested subthread rows,
+  // plus the quick-send row, capped at 360px
+  const quick = quickSend ? QUICK_SEND_H : 0;
+  return Math.min(
+    360,
+    HEADER_H + 8 + quick + count * 48 + Math.max(0, Number(subRows) || 0) * 28,
+  );
 }
 
 export function deriveBotRuntimeState(

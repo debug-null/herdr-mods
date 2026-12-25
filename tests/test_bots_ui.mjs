@@ -37,6 +37,11 @@ test("computeBotsShelfPx sizes Orca 48px rows, 28px nested subthreads, and caps 
   );
   assert.equal(computeBotsShelfPx({ open: true, count: 10, collapsedRail: false }), 360);
   assert.equal(computeBotsShelfPx({ open: true, count: 3, collapsedRail: true }), 36);
+  // The quick-send row needs its own room, otherwise it overlaps the bot cards
+  assert.equal(
+    computeBotsShelfPx({ open: true, count: 2, collapsedRail: false, quickSend: true }),
+    176,
+  );
 });
 
 test("mascotPath resolves Orca mascot avatars and normalizeBotUi sanitizes shared state", () => {
@@ -298,6 +303,7 @@ test("createBotRuntime creates a real space+tab, labels it and sends through hc 
     spaces: () => [],
     agents: () => [],
     run: (name, args) => calls.push({ kind: "run", name, args }),
+    readTextFile: async () => null,
     writeTextFile: async (path, body) => written.set(path, body),
     exec: async (bin, argv) => {
       const cmd = argv.join(" ");
@@ -370,6 +376,7 @@ test("createBotRuntime writes a PEERS.md so bots can message each other", async 
     spaces: () => [],
     agents: () => [],
     run: () => {},
+    readTextFile: async (path) => written.get(path) ?? null,
     writeTextFile: async (path, body) => written.set(path, body),
     exec: async () => ({ code: 0, stdout: "{}" }),
     hc: async () => ({ code: 0, stdout: "{}" }),

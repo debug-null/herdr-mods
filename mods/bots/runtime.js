@@ -19,7 +19,8 @@ export function findBotTerminal(terminals, botId, chatId = null) {
   if (!mine.length) return null;
   if (chatId) {
     // Exact chat only: never fall back to another topic's terminal (cross-talk).
-    return mine.find((t) => t?.labels?.[BOT_CHAT_LABEL] === chatId) || null;
+    const exact = mine.filter((t) => t?.labels?.[BOT_CHAT_LABEL] === chatId);
+    return exact.find((t) => t?.state !== "finished") || exact[0] || null;
   }
   return mine.find((t) => t?.state !== "finished") || mine[0] || null;
 }
@@ -176,7 +177,12 @@ export function createBotRuntime(deps) {
     const home = remote ? await syncRemoteBotHome(remote, bot.id) : plan.home;
 
     const spaces = deps.spaces() || [];
-    const space = findSpaceById(spaces, chat.space_id);
+    // A topic without its own space belongs to the bot's space (if it has one).
+    let space = findSpaceById(spaces, chat.space_id);
+    if (!space) {
+      const sibling = (bot.chats || []).find((c) => c.id !== chat.id && c.space_id);
+      space = sibling ? findSpaceById(spaces, sibling.space_id) : null;
+    }
     let made;
     if (space) {
       made = await appDo("tab.new", {
@@ -188,6 +194,7 @@ export function createBotRuntime(deps) {
     } else {
       made = await appDo("space.new", {
         name: bot.name,
+        tab: chat.title || bot.name,
         folder: home,
         argv: plan.argv,
         machine: remote ?? "",
@@ -258,12 +265,14 @@ export function createBotRuntime(deps) {
     return (bots || [])
       .filter((b) => b && b.id !== selfId)
       .map((b) => {
-        const live = findBotTerminal(terminals, b.id, b.active_chat_id);
+        const chat =
+          (b.chats || []).find((c) => c.id === b.active_chat_id) || (b.chats || [])[0] || null;
+        const live = findBotTerminal(terminals, b.id, chat?.id);
         return {
           id: b.id,
           name: b.name,
           address: live?.address || null,
-          chatTitle: live?.labels?.[BOT_CHAT_LABEL] || null,
+          chatTitle: chat?.title || null,
         };
       });
   }
@@ -283,7 +292,9 @@ export function createBotRuntime(deps) {
           const r = await deps.exec("sh", ["-lc", cmd], { on: remote, timeout: 15000 });
           if (r.code !== 0) continue;
         } else {
-          await deps.writeTextFile(path, body);
+          // writeTextFile is a compare-and-swap: pass the snapshot we read.
+          const prev = await deps.readTextFile(path).catch(() => null);
+          await deps.writeTextFile(path, body, prev);
         }
         written.push(bot.id);
       } catch {}
