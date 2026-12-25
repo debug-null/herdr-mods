@@ -10,7 +10,11 @@ import {
   groupMessagesWithDayDividers,
   reconcilePendingMessages,
 } from "../mods/bot-chat/helpers.js";
-import { buildBotHcRunArgs } from "../mods/bot-chat/runtime.js";
+import {
+  buildBotHcRunArgs,
+  cleanupChatTerminals,
+  createBotRuntime,
+} from "../mods/bot-chat/runtime.js";
 import { filterNonBotAgents } from "../mods/agents/helpers.js";
 
 const NOW = 1_798_205_000_000;
@@ -200,5 +204,84 @@ test("filterNonBotAgents hides herdr.bot terminals and __herdr_bots__ space from
     ["t1"],
   );
 });
+
+test("sendTurn re-syncs remote persona files even when remote terminal is already live, and commits diff only after hc send succeeds", async () => {
+  const calls = [];
+  const rt = createBotRuntime({
+    appHome: () => "/mock/app",
+    machines: () => [{ name: "mac-mini", layout: "ready" }],
+    spaces: () => [],
+    terminals: () => [
+      {
+        address: "mac-mini/t9",
+        state: "live",
+        labels: { "herdr.bot": "guard", "herdr.bot_chat": "home-guard" },
+      },
+    ],
+    agents: () => [],
+    shared: () => ({ "mac-mini": "sha_ok" }),
+    setShared: () => {},
+    run: () => {},
+    sleep: async () => {},
+    exec: async (_bin, argv, opts) => {
+      const cmd = argv[1] || "";
+      calls.push({ kind: "exec", on: opts?.on || null, cmd });
+      if (cmd.includes("prepare-send")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            bot: { id: "guard", machine: "mac-mini", agent: "devin" },
+            chat: { id: "home-guard", terminal_name: "bot-guard-home", agent: "devin" },
+            bot_home: "/mock/app/bots/guard",
+            launch_argv: ["devin"],
+            payload: "[系统参考]...\n\n你好",
+            persona_updated: true,
+            persona_shas: { soul_sha: "s2", memory_sha: "m2" },
+          }),
+        };
+      }
+      if (cmd.includes("shasum")) return { code: 0, stdout: "sha_ok\n" };
+      if (cmd.includes("remote-sync-payload")) {
+        return { code: 0, stdout: JSON.stringify({ bot_id: "guard", root_files: {}, files: {} }) };
+      }
+      if (cmd.includes("write-home")) {
+        return { code: 0, stdout: JSON.stringify({ home: "/remote/bots/guard" }) };
+      }
+      if (cmd.includes("commit-persona-diff")) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }) };
+      }
+      return { code: 0, stdout: "{}" };
+    },
+    hc: async (argv) => {
+      calls.push({ kind: "hc", argv });
+      return { code: 0, stdout: "{}" };
+    },
+  });
+
+  await rt.sendTurn("guard", "home-guard", "你好");
+  const writeHomeIdx = calls.findIndex((c) => c.on === "mac-mini" && c.cmd.includes("write-home"));
+  const hcSendIdx = calls.findIndex((c) => c.kind === "hc" && c.argv[0] === "send");
+  const commitIdx = calls.findIndex((c) => c.kind === "exec" && c.cmd.includes("commit-persona-diff"));
+  assert.ok(writeHomeIdx >= 0, "must sync updated persona files to mac-mini even when terminal is already live");
+  assert.ok(hcSendIdx > writeHomeIdx, "must sync remote home before sending turn");
+  assert.ok(commitIdx > hcSendIdx, "must commit persona diff only AFTER hc send succeeds");
+
+  // Also verify cleanupChatTerminals kills & removes archived topic chat's live terminal
+  const killed = [];
+  await cleanupChatTerminals(
+    "guard",
+    "ch-guard-topic1",
+    [
+      { address: "mac-mini/t9", state: "live", labels: { "herdr.bot": "guard", "herdr.bot_chat": "home-guard" } },
+      { address: "mac-mini/t10", state: "live", labels: { "herdr.bot": "guard", "herdr.bot_chat": "ch-guard-topic1" } },
+    ],
+    async (argv) => {
+      killed.push(argv.join(" "));
+      return { code: 0 };
+    },
+  );
+  assert.deepEqual(killed, ["kill mac-mini/t10", "rm mac-mini/t10"]);
+});
+
 
 

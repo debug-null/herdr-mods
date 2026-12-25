@@ -288,7 +288,8 @@ def cmd_prepare_send(args: argparse.Namespace) -> int:
         if not chat:
             sys.stderr.write(f"no such chat: {cid}\n")
             return 1
-        diff_note = db.consume_persona_diff(conn, chat_id=cid)
+        peeked = db.peek_persona_diff(conn, chat_id=cid)
+        diff_note = peeked["note"] if peeked else None
         is_new = chat["transcript_ref"] is None and (
             chat["session_id"] is None or chat["agent"] == "claude"
         )
@@ -318,10 +319,29 @@ def cmd_prepare_send(args: argparse.Namespace) -> int:
             "launch_argv": launch_argv,
             "exclude_sids": other_sids,
             "payload": full_payload,
-            "persona_updated": bool(diff_note),
+            "persona_updated": bool(peeked),
+            "persona_shas": (
+                {"soul_sha": peeked["soul_sha"], "memory_sha": peeked["memory_sha"]}
+                if peeked
+                else None
+            ),
         },
         True,
     )
+
+
+def cmd_commit_persona_diff(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        db.commit_persona_diff(
+            conn,
+            chat_id=args.chat_id,
+            soul_sha=args.soul_sha,
+            memory_sha=args.memory_sha,
+        )
+    finally:
+        conn.close()
+    return _emit({"ok": True}, True)
 
 
 def cmd_record_transcript(args: argparse.Namespace) -> int:
@@ -491,6 +511,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pp.add_argument("--chat")
     sp_pp.add_argument("--json", action="store_true")
     sp_pp.set_defaults(func=cmd_prepare_send)
+
+    sp_cp = sub.add_parser("commit-persona-diff")
+    sp_cp.add_argument("chat_id")
+    sp_cp.add_argument("--soul-sha", required=True)
+    sp_cp.add_argument("--memory-sha", required=True)
+    sp_cp.set_defaults(func=cmd_commit_persona_diff)
 
     sp_rt = sub.add_parser("record-transcript")
     sp_rt.add_argument("chat_id")

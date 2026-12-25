@@ -45,7 +45,7 @@ import {
   hexWithAlpha,
   reconcilePendingMessages,
 } from "./helpers.js";
-import { createBotRuntime } from "./runtime.js";
+import { cleanupChatTerminals, createBotRuntime } from "./runtime.js";
 
 const stopMouse = (_e, cx) => cx.stop_propagation();
 
@@ -419,6 +419,7 @@ export default class BotChatWindow extends View {
     if (!this.bot) return;
     cx.spawn(async (cx) => {
       try {
+        await cleanupChatTerminals(this.bot.id, chatId, terminals(), hc);
         this.bot = await this.rt.runLocalBotCli(["chat-archive", this.bot.id, chatId, "--json"]);
         const detail = await this.rt.runLocalBotCli(["show", this.bot.id, "--json"]);
         this.messages = detail.cached?.messages || [];

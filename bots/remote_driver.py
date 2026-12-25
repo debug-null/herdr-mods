@@ -24,8 +24,7 @@ PASTED_TAG_RE = re.compile(
     r'^\s*<pasted_content\b[^>]*>\n?([\s\S]*?)\n?</pasted_content[^>]*>\s*$'
 )
 PERSONA_NOTE_RE = re.compile(
-    r"^\[系统参考：主人刚刚更新了你的人设或记忆文件[\s\S]*?\]\s*(?:### 最新[\s\S]*?```\s*)+",
-    re.MULTILINE,
+    r"^\s*\[系统参考：主人刚刚更新了你的人设或记忆文件[\s\S]*?\[/系统参考\]\s*",
 )
 DEVIN_CWD_RE = re.compile(r"Current workspace directories:\s*(?:\n|\\n)\s*(.+?) \(cwd\)")
 

@@ -149,6 +149,31 @@ class BotsDbTests(unittest.TestCase):
             db.consume_persona_diff(self.conn, bots_root=self.bots_root, chat_id=chat_id)
         )
 
+    def test_peek_persona_diff_preserves_update_until_explicit_commit(self):
+        bot = db.create_bot(
+            self.conn, bots_root=self.bots_root, name="幕僚长", template_id="chief"
+        )
+        cid = bot["active_chat_id"]
+        db.write_persona(
+            self.conn,
+            bots_root=self.bots_root,
+            bot_id=bot["id"],
+            memory="# MEMORY\n- 记住：测试失败不提交\n",
+        )
+        peek1 = db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
+        self.assertIsNotNone(peek1)
+        peek2 = db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
+        self.assertIsNotNone(peek2)
+        db.commit_persona_diff(
+            self.conn,
+            chat_id=cid,
+            soul_sha=peek2["soul_sha"],
+            memory_sha=peek2["memory_sha"],
+        )
+        self.assertIsNone(
+            db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
+        )
+
     def test_transcript_cache_roundtrip_and_soft_trash_delete(self):
         bot = db.create_bot(
             self.conn,

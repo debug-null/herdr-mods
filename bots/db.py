@@ -698,12 +698,12 @@ def write_persona(
     return write_bot_home(root, cur)
 
 
-def consume_persona_diff(
+def peek_persona_diff(
     conn: sqlite3.Connection,
     *,
     chat_id: str,
     bots_root: str | None = None,
-) -> str | None:
+) -> dict[str, str] | None:
     root = bots_root or default_bots_root()
     chat = get_chat(conn, chat_id)
     if not chat:
@@ -718,16 +718,48 @@ def consume_persona_diff(
     if not changed_parts:
         return None
 
+    note = (
+        "[系统参考：主人刚刚更新了你的人设或记忆文件，以下是最新生效状态（仅作参考背景，下方紧接着是主人的本轮消息）]\n\n"
+        + "\n\n".join(changed_parts)
+        + "\n[/系统参考]"
+    )
+    return {
+        "note": note,
+        "soul_sha": persona["soul_sha"],
+        "memory_sha": persona["memory_sha"],
+    }
+
+
+def commit_persona_diff(
+    conn: sqlite3.Connection,
+    *,
+    chat_id: str,
+    soul_sha: str,
+    memory_sha: str,
+) -> None:
     with conn:
         conn.execute(
             "UPDATE bot_chats SET soul_sha = ?, memory_sha = ? WHERE id = ?",
-            (persona["soul_sha"], persona["memory_sha"], chat_id),
+            (soul_sha, memory_sha, chat_id),
         )
 
-    return (
-        "[系统参考：主人刚刚更新了你的人设或记忆文件，以下是最新生效状态（仅作参考背景，下方紧接着是主人的本轮消息）]\n\n"
-        + "\n\n".join(changed_parts)
+
+def consume_persona_diff(
+    conn: sqlite3.Connection,
+    *,
+    chat_id: str,
+    bots_root: str | None = None,
+) -> str | None:
+    peeked = peek_persona_diff(conn, chat_id=chat_id, bots_root=bots_root)
+    if not peeked:
+        return None
+    commit_persona_diff(
+        conn,
+        chat_id=chat_id,
+        soul_sha=peeked["soul_sha"],
+        memory_sha=peeked["memory_sha"],
     )
+    return peeked["note"]
 
 
 def save_transcript_cache(

@@ -39,6 +39,40 @@ class BotsDriverTests(unittest.TestCase):
         self.assertTrue(was_hc)
         self.assertEqual(text, "帮我检查一下登录逻辑\n第二行")
 
+    def test_unwrap_hc_strips_full_persona_update_block_including_fenced_code(self):
+        env = os.environ.copy()
+        env["HERDR_APP_HOME"] = self.home
+        c1 = subprocess.run(
+            [sys.executable, CLI_PATH, "create", "--name", "幕僚长", "--template", "chief", "--agent", "opencode", "--json"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+        )
+        bot = json.loads(c1.stdout)
+        soul_with_fence = "# 幕僚长\n\n示例命令：\n```bash\nnpm test\n```\n"
+        subprocess.run(
+            [sys.executable, CLI_PATH, "persona-set", bot["id"], "--soul", soul_with_fence, "--json"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        prep = subprocess.run(
+            [sys.executable, CLI_PATH, "prepare-send", bot["id"], "--chat", bot["active_chat_id"], "--json"],
+            input="帮我看看项目结构",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        payload = json.loads(prep.stdout)["payload"]
+        clean, was_hc = remote_driver.unwrap_hc_text(f'<hc from="ui">{payload}</hc>')
+        self.assertTrue(was_hc)
+        self.assertEqual(clean, "帮我看看项目结构")
+
     def test_build_launch_argv_never_uses_fuzzy_continue(self):
         # Claude new chat with preassigned uuid -> --session-id
         c_new = remote_driver.build_launch_argv(

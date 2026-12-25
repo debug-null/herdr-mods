@@ -59,6 +59,19 @@ export function buildBotHcRunArgs({
 
 const REMOTE_DRIVER_EXPR = '"$HOME/.config/herdr-app/bots/remote_driver.py"';
 
+export async function cleanupChatTerminals(botId, chatId, termList, hcFn) {
+  const matches = (termList || []).filter(
+    (tm) =>
+      tm?.state === "live" &&
+      tm?.labels?.["herdr.bot"] === botId &&
+      (!chatId || tm?.labels?.["herdr.bot_chat"] === chatId),
+  );
+  for (const tm of matches) {
+    await hcFn(["kill", tm.address]).catch(() => {});
+    await hcFn(["rm", tm.address]).catch(() => {});
+  }
+}
+
 export function createBotRuntime(deps) {
   const localBotCli = () => `${deps.appHome()}/bots/bot`;
   const localDriver = () => `${deps.appHome()}/bots/remote_driver.py`;
@@ -174,13 +187,16 @@ export function createBotRuntime(deps) {
     );
   }
 
-  async function ensureChatTerminal({ bot, chat, botHome, launchArgv }) {
+  async function ensureChatTerminal({ bot, chat, botHome, launchArgv, personaUpdated = false }) {
     const m = bot?.machine && bot.machine !== "local" ? bot.machine : null;
     if (!isMachineOnline(m)) {
       throw new Error(`远端机器 ${m} 当前离线，连接恢复后即可发送消息`);
     }
     const live = findLiveChatTerminal(bot, chat.id);
     if (live) {
+      if (m && personaUpdated) {
+        await syncRemoteBotHome(m, bot.id);
+      }
       return { address: live.address, spawned: false };
     }
 
@@ -224,6 +240,7 @@ export function createBotRuntime(deps) {
       chat: prep.chat,
       botHome: prep.bot_home,
       launchArgv: prep.launch_argv,
+      personaUpdated: Boolean(prep.persona_updated),
     });
     if (spawned) {
       await deps.sleep(450);
@@ -231,6 +248,16 @@ export function createBotRuntime(deps) {
     const s = await deps.hc(["send", address, prep.payload]);
     if (s.code !== 0) {
       throw new Error(`发送消息失败: ${(s.stderr || s.stdout || "").trim()}`);
+    }
+    if (prep.persona_shas?.soul_sha && prep.persona_shas?.memory_sha) {
+      await runLocalBotCli([
+        "commit-persona-diff",
+        prep.chat.id,
+        "--soul-sha",
+        prep.persona_shas.soul_sha,
+        "--memory-sha",
+        prep.persona_shas.memory_sha,
+      ]).catch(() => {});
     }
     return { address, chat: prep.chat, personaUpdated: prep.persona_updated };
   }
