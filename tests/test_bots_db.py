@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -173,6 +174,165 @@ class BotsDbTests(unittest.TestCase):
         self.assertIsNone(
             db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
         )
+
+    def test_bot_prefs_persist_and_connectors_crud(self):
+        bot = db.create_bot(
+            self.conn,
+            bots_root=self.bots_root,
+            bot_id="ops",
+            name="运维助手",
+            template_id="inspector",
+            agent="devin",
+        )
+        self.assertIs(bot["look_around_on"], True)
+        self.assertIs(bot["tidy_memory_on"], True)
+
+        disabled = db.update_bot(
+            self.conn,
+            bots_root=self.bots_root,
+            bot_id="ops",
+            look_around_on=False,
+            tidy_memory_on=False,
+        )
+        self.assertIs(disabled["look_around_on"], False)
+        self.assertIs(disabled["tidy_memory_on"], False)
+        # Unrelated update must preserve persisted preference flags
+        renamed = db.update_bot(
+            self.conn, bots_root=self.bots_root, bot_id="ops", name="值班运维"
+        )
+        self.assertIs(renamed["look_around_on"], False)
+        self.assertIs(renamed["tidy_memory_on"], False)
+
+        conn1 = db.add_connector(
+            self.conn,
+            bot_id="ops",
+            kind="feishu",
+            name="飞书 / Lark",
+            status="connected",
+            detail="值班群 @提及",
+            how="@值班运维",
+        )
+        self.assertTrue(conn1["id"].startswith("cx-"))
+        self.assertEqual(conn1["status"], "connected")
+        listed = db.list_connectors(self.conn, "ops")
+        self.assertEqual([c["kind"] for c in listed], ["feishu"])
+        upd = db.update_connector(self.conn, conn1["id"], status="disabled", detail="已停用")
+        self.assertEqual(upd["status"], "disabled")
+        self.assertEqual(upd["detail"], "已停用")
+        db.remove_connector(self.conn, conn1["id"])
+        self.assertEqual(db.list_connectors(self.conn, "ops"), [])
+
+    def test_tidy_memory_dedupes_and_archives_duplicates(self):
+        bot = db.create_bot(
+            self.conn,
+            bots_root=self.bots_root,
+            bot_id="tidy-bot",
+            name="整理助手",
+            template_id="custom",
+            agent="opencode",
+        )
+        db.write_persona(
+            self.conn,
+            bots_root=self.bots_root,
+            bot_id="tidy-bot",
+            memory="# MEMORY\n\n- 事实 A\n- 事实 B\n- 事实 A\n- 事实 B\n",
+        )
+        res = db.tidy_memory(self.conn, "tidy-bot", bots_root=self.bots_root)
+        self.assertEqual(res["removed"], 2)
+        self.assertEqual(res["kept"], 2)
+        persona = db.read_persona(bots_root=self.bots_root, bot_id="tidy-bot")
+        facts = [ln for ln in persona["memory"].splitlines() if ln.strip().startswith("- ")]
+        self.assertEqual(facts, ["- 事实 A", "- 事实 B"])
+        archive = os.path.join(self.bots_root, "tidy-bot", "memory", "archive.md")
+        self.assertTrue(os.path.isfile(archive))
+        with open(archive, "r", encoding="utf-8") as f:
+            self.assertIn("事实 A", f.read())
+
+    def test_orca_list_import_force_sync_and_detail_fields(self):
+        orca_root = os.path.join(self.app_home, ".orca", "bots")
+        src = os.path.join(orca_root, "codebridge")
+        os.makedirs(os.path.join(src, "skills", "multi-source-research"))
+        os.makedirs(os.path.join(src, "memory"))
+        with open(os.path.join(src, "bot.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "id": "orca-uuid-1",
+                    "name": "天问",
+                    "agent": "claude",
+                    "avatar": "mascot:N1",
+                },
+                f,
+                ensure_ascii=False,
+            )
+        with open(os.path.join(src, "SOUL.md"), "w", encoding="utf-8") as f:
+            f.write("# 天问\n\n负责跨仓架构与线上诊断。\n")
+        with open(os.path.join(src, "MEMORY.md"), "w", encoding="utf-8") as f:
+            f.write("# MEMORY\n- 已导入事实\n")
+        with open(
+            os.path.join(src, "skills", "multi-source-research", "SKILL.md"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("---\nname: multi-source-research\ndescription: 多源调研方法\n---\n# 多源调研\n")
+        with open(os.path.join(src, "memory", "sso.md"), "w", encoding="utf-8") as f:
+            f.write("# SSO 笔记\n")
+
+        items = db.list_orca_bots(self.conn, orca_root=orca_root)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "codebridge")
+        self.assertEqual(items[0]["name"], "天问")
+        self.assertEqual(items[0]["avatar"], "mascot:N1")
+        self.assertIn("multi-source-research", items[0]["skills"])
+        self.assertIn("memory/sso.md", items[0]["memoryFiles"])
+        self.assertIsNone(items[0]["imported_bot_id"])
+
+        res = db.import_orca_bot(
+            self.conn, "codebridge", orca_root=orca_root, bots_root=self.bots_root
+        )
+        self.assertTrue(res["imported"])
+        bot = res["bot"]
+        self.assertEqual(bot["id"], "codebridge")
+        self.assertEqual(bot["name"], "天问")
+        self.assertEqual(bot["agent"], "claude")
+        self.assertEqual(bot["avatar"], "mascot:N1")
+        self.assertEqual(bot["source"], "orca:codebridge")
+        bdir = os.path.join(self.bots_root, "codebridge")
+        for rel in ("SOUL.md", "MEMORY.md", "AGENTS.md", "CLAUDE.md", "bot.json",
+                    "skills/multi-source-research/SKILL.md", "memory/sso.md"):
+            self.assertTrue(os.path.isfile(os.path.join(bdir, rel)), rel)
+
+        items2 = db.list_orca_bots(
+            self.conn, orca_root=orca_root, bots_root=self.bots_root
+        )
+        self.assertEqual(items2[0]["imported_bot_id"], "codebridge")
+
+        # Re-import without force must not create duplicates
+        again = db.import_orca_bot(
+            self.conn, "codebridge", orca_root=orca_root, bots_root=self.bots_root
+        )
+        self.assertFalse(again["imported"])
+        self.assertEqual(len(db.list_bots(self.conn)), 1)
+
+        # Force re-sync refreshes SOUL.md / MEMORY.md from Orca
+        with open(os.path.join(src, "SOUL.md"), "w", encoding="utf-8") as f:
+            f.write("# 天问\n\n第二版灵魂。\n")
+        synced = db.import_orca_bot(
+            self.conn,
+            "codebridge",
+            orca_root=orca_root,
+            bots_root=self.bots_root,
+            force=True,
+        )
+        self.assertTrue(synced["imported"])
+        self.assertIn("第二版灵魂", db.read_persona(bots_root=self.bots_root, bot_id="codebridge")["soul"])
+
+        detail = db.get_bot_detail(self.conn, "codebridge", bots_root=self.bots_root)
+        self.assertEqual(detail["bot"]["id"], "codebridge")
+        self.assertIn("天问", detail["persona"]["soul"])
+        self.assertEqual(detail["skills"][0]["name"], "multi-source-research")
+        self.assertIn("多源调研", detail["skills"][0]["description"])
+        self.assertTrue(any(f["path"] == "memory/sso.md" for f in detail["files"]))
+        self.assertEqual(detail["connectors"], [])
 
     def test_transcript_cache_roundtrip_and_soft_trash_delete(self):
         bot = db.create_bot(

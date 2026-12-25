@@ -39,9 +39,27 @@ CREATE TABLE IF NOT EXISTS bots (
   active_chat_id TEXT NOT NULL,
   sidebar_order  INTEGER NOT NULL DEFAULT 0,
   last_read_at   INTEGER NOT NULL DEFAULT 0,
+  source         TEXT,
+  look_around_on INTEGER NOT NULL DEFAULT 1,
+  tidy_memory_on INTEGER NOT NULL DEFAULT 1,
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bot_connectors (
+  id          TEXT PRIMARY KEY,
+  bot_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'connected',
+  detail      TEXT,
+  how         TEXT,
+  config_json TEXT,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_connectors_bot ON bot_connectors(bot_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS bot_chats (
   id               TEXT PRIMARY KEY,
@@ -135,12 +153,31 @@ def open_db(path: str | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA_SQL)
+    _migrate_schema(conn)
     with conn:
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
         )
     return conn
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(bots)").fetchall()}
+    for col, ddl in (
+        ("source", "ALTER TABLE bots ADD COLUMN source TEXT"),
+        (
+            "look_around_on",
+            "ALTER TABLE bots ADD COLUMN look_around_on INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "tidy_memory_on",
+            "ALTER TABLE bots ADD COLUMN tidy_memory_on INTEGER NOT NULL DEFAULT 1",
+        ),
+    ):
+        if col not in cols:
+            conn.execute(ddl)
+    conn.commit()
 
 
 def slugify_bot_id(raw_id: str | None, existing_ids: set[str] | None = None) -> str:
@@ -165,6 +202,7 @@ def write_bot_home(
     bot_meta: dict[str, Any],
     *,
     initial_soul: str | None = None,
+    initial_memory: str | None = None,
 ) -> dict[str, str]:
     """Seed SOUL.md / MEMORY.md only if absent; always refresh managed AGENTS.md / CLAUDE.md / bot.json."""
     os.makedirs(bots_root, exist_ok=True)
@@ -186,7 +224,8 @@ def write_bot_home(
         seed_soul = (initial_soul or tpl["soul"]).strip() + "\n"
         _atomic_write(soul_path, seed_soul)
     if not os.path.isfile(memory_path):
-        _atomic_write(memory_path, "# MEMORY\n")
+        seed_memory = (initial_memory or "# MEMORY\n").strip() + "\n"
+        _atomic_write(memory_path, seed_memory)
 
     soul_text = _read_text(soul_path, "")
     memory_text = _read_text(memory_path, "")
@@ -225,6 +264,9 @@ def write_bot_home(
             "model": bot_meta.get("model"),
             "effort": bot_meta.get("effort"),
             "template_id": bot_meta.get("template_id"),
+            "source": bot_meta.get("source"),
+            "lookAroundOn": bool(bot_meta.get("look_around_on", True)),
+            "tidyMemoryOn": bool(bot_meta.get("tidy_memory_on", True)),
         },
         ensure_ascii=False,
         indent=2,
@@ -284,6 +326,13 @@ def _hydrate_bot(row: sqlite3.Row, chats: list[dict[str, Any]]) -> dict[str, Any
         "chats": chats,
         "sidebar_order": row["sidebar_order"],
         "last_read_at": row["last_read_at"],
+        "source": row["source"] if "source" in row.keys() else None,
+        "look_around_on": (
+            bool(row["look_around_on"]) if "look_around_on" in row.keys() else True
+        ),
+        "tidy_memory_on": (
+            bool(row["tidy_memory_on"]) if "tidy_memory_on" in row.keys() else True
+        ),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -347,6 +396,10 @@ def create_bot(
     avatar: str | None = None,
     color: str | None = None,
     soul: str | None = None,
+    memory: str | None = None,
+    source: str | None = None,
+    look_around_on: bool = True,
+    tidy_memory_on: bool = True,
 ) -> dict[str, Any]:
     root = bots_root or default_bots_root()
     tpl = tpl_mod.get_template(template_id)
@@ -378,8 +431,11 @@ def create_bot(
         "model": model or None,
         "effort": effort or None,
         "template_id": tpl["id"],
+        "source": source,
+        "look_around_on": bool(look_around_on),
+        "tidy_memory_on": bool(tidy_memory_on),
     }
-    files_info = write_bot_home(root, meta, initial_soul=soul)
+    files_info = write_bot_home(root, meta, initial_soul=soul, initial_memory=memory)
 
     with conn:
         order_row = conn.execute(
@@ -391,8 +447,8 @@ def create_bot(
             INSERT INTO bots (
               id, name, avatar, color, machine, agent, model, effort,
               template_id, active_chat_id, sidebar_order, last_read_at,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              source, look_around_on, tidy_memory_on, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 bid,
@@ -407,6 +463,9 @@ def create_bot(
                 home_chat_id,
                 next_order,
                 ts,
+                source,
+                1 if look_around_on else 0,
+                1 if tidy_memory_on else 0,
                 ts,
                 ts,
             ),
@@ -452,6 +511,8 @@ def update_bot(
     avatar: str | None = None,
     color: str | None = None,
     machine: str | None = "__UNSET__",
+    look_around_on: bool | None = None,
+    tidy_memory_on: bool | None = None,
 ) -> dict[str, Any]:
     root = bots_root or default_bots_root()
     cur = get_bot(conn, bot_id)
@@ -469,6 +530,8 @@ def update_bot(
         if machine == "__UNSET__"
         else (None if not machine or machine == "local" else machine.strip())
     )
+    next_look = cur.get("look_around_on", True) if look_around_on is None else bool(look_around_on)
+    next_tidy = cur.get("tidy_memory_on", True) if tidy_memory_on is None else bool(tidy_memory_on)
     ts = now_ms()
 
     with conn:
@@ -476,7 +539,8 @@ def update_bot(
             """
             UPDATE bots
                SET name = ?, avatar = ?, color = ?, machine = ?,
-                   agent = ?, model = ?, effort = ?, updated_at = ?
+                   agent = ?, model = ?, effort = ?,
+                   look_around_on = ?, tidy_memory_on = ?, updated_at = ?
              WHERE id = ?
             """,
             (
@@ -487,6 +551,8 @@ def update_bot(
                 next_agent,
                 next_model,
                 next_effort,
+                1 if next_look else 0,
+                1 if next_tidy else 0,
                 ts,
                 bot_id,
             ),
@@ -812,3 +878,469 @@ def delete_bot(
     else:
         os.makedirs(trash_dest, exist_ok=True)
     return trash_dest
+
+
+# ── Connectors (Orca-style external channels stored per Bot in SQLite WAL) ──
+
+
+def _hydrate_connector(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        config = json.loads(row["config_json"]) if row["config_json"] else None
+    except (TypeError, ValueError):
+        config = None
+    return {
+        "id": row["id"],
+        "bot_id": row["bot_id"],
+        "kind": row["kind"],
+        "name": row["name"],
+        "status": row["status"],
+        "detail": row["detail"] or "",
+        "how": row["how"] or "",
+        "config": config,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_connectors(conn: sqlite3.Connection, bot_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM bot_connectors WHERE bot_id = ? ORDER BY created_at ASC, rowid ASC",
+        (bot_id,),
+    ).fetchall()
+    return [_hydrate_connector(r) for r in rows]
+
+
+def add_connector(
+    conn: sqlite3.Connection,
+    *,
+    bot_id: str,
+    kind: str,
+    name: str | None = None,
+    status: str = "connected",
+    detail: str | None = None,
+    how: str | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not get_bot(conn, bot_id):
+        raise KeyError(f"未找到 Bot: {bot_id}")
+    clean_kind = re.sub(r"[^a-z0-9-]+", "-", (kind or "webhook").strip().lower()).strip("-") or "webhook"
+    cid = f"cx-{clean_kind}-{secrets.token_hex(4)}"
+    ts = now_ms()
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO bot_connectors (
+              id, bot_id, kind, name, status, detail, how, config_json,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                bot_id,
+                clean_kind,
+                (name or clean_kind).strip(),
+                (status or "connected").strip(),
+                (detail or "").strip(),
+                (how or "").strip(),
+                json.dumps(config, ensure_ascii=False) if config is not None else None,
+                ts,
+                ts,
+            ),
+        )
+    row = conn.execute("SELECT * FROM bot_connectors WHERE id = ?", (cid,)).fetchone()
+    return _hydrate_connector(row)
+
+
+def update_connector(
+    conn: sqlite3.Connection,
+    connector_id: str,
+    *,
+    status: str | None = None,
+    detail: str | None = None,
+    how: str | None = None,
+    name: str | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM bot_connectors WHERE id = ?", (connector_id,)
+    ).fetchone()
+    if not row:
+        raise KeyError(f"未找到连接器: {connector_id}")
+    cur = _hydrate_connector(row)
+    ts = now_ms()
+    with conn:
+        conn.execute(
+            """
+            UPDATE bot_connectors
+               SET name = ?, status = ?, detail = ?, how = ?, config_json = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                name.strip() if name is not None else cur["name"],
+                status.strip() if status is not None else cur["status"],
+                detail.strip() if detail is not None else cur["detail"],
+                how.strip() if how is not None else cur["how"],
+                (
+                    json.dumps(config, ensure_ascii=False)
+                    if config is not None
+                    else (
+                        json.dumps(cur["config"], ensure_ascii=False)
+                        if cur["config"] is not None
+                        else None
+                    )
+                ),
+                ts,
+                connector_id,
+            ),
+        )
+    row = conn.execute(
+        "SELECT * FROM bot_connectors WHERE id = ?", (connector_id,)
+    ).fetchone()
+    return _hydrate_connector(row)
+
+
+def remove_connector(conn: sqlite3.Connection, connector_id: str) -> bool:
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM bot_connectors WHERE id = ?", (connector_id,)
+        )
+    return cur.rowcount > 0
+
+
+# ── Bot home introspection: skills / memory files / files ──
+
+
+def _skill_description(skill_md_path: str, fallback: str) -> str:
+    text = _read_text(skill_md_path, "")
+    if not text:
+        return fallback
+    m = re.search(r"^description:\s*[\"']?(.+?)[\"']?\s*$", text, re.MULTILINE)
+    if m:
+        return m.group(1).strip()
+    for line in text.splitlines():
+        ln = line.strip()
+        if ln and not ln.startswith(("#", "---", "name:", "description:")):
+            return ln[:96]
+    return fallback
+
+
+def list_bot_skills(bots_root: str, bot_id: str) -> list[dict[str, str]]:
+    sdir = os.path.join(bots_root, bot_id, "skills")
+    if not os.path.isdir(sdir):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in sorted(os.listdir(sdir)):
+        if entry.startswith("."):
+            continue
+        full = os.path.join(sdir, entry)
+        if os.path.isdir(full):
+            md = os.path.join(full, "SKILL.md")
+            out.append(
+                {
+                    "name": entry,
+                    "description": _skill_description(md, f"位于 skills/{entry}/"),
+                }
+            )
+        elif entry.endswith(".md"):
+            name = entry[:-3]
+            out.append(
+                {
+                    "name": name,
+                    "description": _skill_description(full, f"位于 skills/{entry}"),
+                }
+            )
+    return out
+
+
+def list_bot_memory_files(bots_root: str, bot_id: str) -> list[str]:
+    mdir = os.path.join(bots_root, bot_id, "memory")
+    if not os.path.isdir(mdir):
+        return []
+    out: list[str] = []
+    for root, _dirs, files in os.walk(mdir):
+        for fn in sorted(files):
+            if not fn.endswith(".md") or fn.startswith("."):
+                continue
+            rel = os.path.relpath(os.path.join(root, fn), os.path.join(bots_root, bot_id))
+            out.append(rel.replace(os.sep, "/"))
+    return sorted(out)
+
+
+def list_bot_files(bots_root: str, bot_id: str) -> list[dict[str, str]]:
+    files = [
+        {"path": "SOUL.md", "desc": "核心身份与行为准则（用户可编辑）"},
+        {"path": "MEMORY.md", "desc": "长期事实记忆（可添加 / 忘记）"},
+        {"path": "AGENTS.md", "desc": "托管：聚合规则、人设与记忆入口"},
+        {"path": "CLAUDE.md", "desc": "托管：Claude 入口文件"},
+        {"path": "bot.json", "desc": "Bot 元数据与吉祥物配置"},
+    ]
+    for rel in list_bot_memory_files(bots_root, bot_id):
+        files.append({"path": rel, "desc": "主题记忆文件"})
+    return files
+
+
+def get_bot_detail(
+    conn: sqlite3.Connection,
+    bot_id: str,
+    bots_root: str | None = None,
+) -> dict[str, Any]:
+    root = bots_root or default_bots_root()
+    bot = get_bot(conn, bot_id)
+    if not bot:
+        raise KeyError(f"未找到 Bot: {bot_id}")
+    persona = read_persona(bots_root=root, bot_id=bot_id)
+    return {
+        "bot": bot,
+        "persona": persona,
+        "connectors": list_connectors(conn, bot_id),
+        "skills": list_bot_skills(root, bot_id),
+        "memoryFiles": list_bot_memory_files(root, bot_id),
+        "files": list_bot_files(root, bot_id),
+    }
+
+
+# ── Safe memory tidy-up (dedupe bullets, archive duplicates) ──
+
+
+def tidy_memory(
+    conn: sqlite3.Connection,
+    bot_id: str,
+    bots_root: str | None = None,
+) -> dict[str, Any]:
+    root = bots_root or default_bots_root()
+    bot = get_bot(conn, bot_id)
+    if not bot:
+        raise KeyError(f"未找到 Bot: {bot_id}")
+    bdir = os.path.join(root, bot_id)
+    mem_path = os.path.join(bdir, "MEMORY.md")
+    raw = _read_text(mem_path, "")
+    seen: set[str] = set()
+    kept_lines: list[str] = []
+    duplicates: list[str] = []
+    kept = 0
+    for line in raw.splitlines():
+        m = re.match(r"^\s*[-*]\s+(.+)$", line)
+        if m:
+            norm = " ".join(m.group(1).split()).strip().lower()
+            if norm in seen:
+                duplicates.append(line.strip())
+                continue
+            seen.add(norm)
+            kept += 1
+        kept_lines.append(line)
+    if not duplicates:
+        return {"removed": 0, "kept": kept, "archive_path": None}
+
+    new_memory = "\n".join(kept_lines).rstrip() + "\n"
+    _atomic_write(mem_path, new_memory)
+    archive_path = os.path.join(bdir, "memory", "archive.md")
+    os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+    prev_archive = _read_text(archive_path, "")
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    block = (
+        f"\n\n## 整理去重 · {stamp}\n"
+        + "\n".join(f"- [已归档重复] {d}" for d in duplicates)
+        + "\n"
+    )
+    _atomic_write(archive_path, (prev_archive.rstrip() + block).lstrip("\n"))
+    write_bot_home(root, bot)
+    return {
+        "removed": len(duplicates),
+        "kept": kept,
+        "archive_path": "memory/archive.md",
+    }
+
+
+# ── Import existing Orca Bots (~/.orca/bots/<id>) ──
+
+_ORCA_AGENT_MAP = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "openai": "codex",
+    "devin": "devin",
+    "pi": "pi",
+    "omp": "omp",
+    "opencode": "opencode",
+}
+
+
+def default_orca_bots_root() -> str:
+    explicit = os.environ.get("HERDR_ORCA_BOTS_ROOT")
+    if explicit:
+        return os.path.expanduser(explicit)
+    return os.path.expanduser("~/.orca/bots")
+
+
+def _read_orca_bot_meta(orca_dir: str) -> dict[str, Any]:
+    meta_path = os.path.join(orca_dir, "bot.json")
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _orca_skill_names(orca_dir: str) -> list[str]:
+    sdir = os.path.join(orca_dir, "skills")
+    if not os.path.isdir(sdir):
+        return []
+    out: list[str] = []
+    for entry in sorted(os.listdir(sdir)):
+        if entry.startswith("."):
+            continue
+        full = os.path.join(sdir, entry)
+        if os.path.isdir(full) or entry.endswith(".md"):
+            out.append(entry[:-3] if entry.endswith(".md") else entry)
+    return out
+
+
+def list_orca_bots(
+    conn: sqlite3.Connection | None = None,
+    *,
+    orca_root: str | None = None,
+    bots_root: str | None = None,
+) -> list[dict[str, Any]]:
+    del bots_root
+    root = orca_root or default_orca_bots_root()
+    if not os.path.isdir(root):
+        return []
+    imported_map: dict[str, str] = {}
+    if conn is not None:
+        for row in conn.execute(
+            "SELECT id, source FROM bots WHERE source IS NOT NULL"
+        ).fetchall():
+            src = str(row["source"] or "")
+            if src.startswith("orca:"):
+                imported_map[src[len("orca:") :]] = str(row["id"])
+    out: list[dict[str, Any]] = []
+    for entry in sorted(os.listdir(root)):
+        if entry.startswith("."):
+            continue
+        odir = os.path.join(root, entry)
+        if not os.path.isdir(odir):
+            continue
+        raw = _read_orca_bot_meta(odir)
+        if not raw and not os.path.isfile(os.path.join(odir, "SOUL.md")):
+            continue
+        memory_files: list[str] = []
+        mdir = os.path.join(odir, "memory")
+        if os.path.isdir(mdir):
+            for mroot, _mdirs, mfiles in os.walk(mdir):
+                for fn in sorted(mfiles):
+                    if fn.endswith(".md") and not fn.startswith("."):
+                        rel = os.path.relpath(
+                            os.path.join(mroot, fn), odir
+                        ).replace(os.sep, "/")
+                        memory_files.append(rel)
+        soul_path = os.path.join(odir, "SOUL.md")
+        soul_bytes = os.path.getsize(soul_path) if os.path.isfile(soul_path) else 0
+        out.append(
+            {
+                "id": entry,
+                "dir": odir,
+                "name": str(raw.get("name") or entry).strip(),
+                "agent": str(raw.get("agent") or "opencode").strip().lower(),
+                "avatar": str(raw.get("avatar") or "").strip() or None,
+                "skills": _orca_skill_names(odir),
+                "memoryFiles": sorted(memory_files),
+                "hasSoul": soul_bytes > 0,
+                "soulBytes": soul_bytes,
+                "imported_bot_id": imported_map.get(entry),
+            }
+        )
+    return out
+
+
+def _copy_dir_contents(src: str, dst: str) -> None:
+    if not os.path.isdir(src):
+        return
+    os.makedirs(dst, exist_ok=True)
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+
+
+def import_orca_bot(
+    conn: sqlite3.Connection,
+    orca_id: str,
+    *,
+    orca_root: str | None = None,
+    bots_root: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    root = bots_root or default_bots_root()
+    oroot = orca_root or default_orca_bots_root()
+    odir = os.path.join(oroot, orca_id)
+    if not os.path.isdir(odir):
+        raise ValueError(f"未找到 Orca Bot 目录: {odir}")
+    raw = _read_orca_bot_meta(odir)
+    name = str(raw.get("name") or orca_id).strip() or orca_id
+    agent_raw = str(raw.get("agent") or "opencode").strip().lower()
+    agent = _ORCA_AGENT_MAP.get(agent_raw, "opencode")
+    avatar = str(raw.get("avatar") or "").strip() or "mascot:N1"
+    source = f"orca:{orca_id}"
+    soul = _read_text(os.path.join(odir, "SOUL.md"), "")
+    memory = _read_text(os.path.join(odir, "MEMORY.md"), "")
+
+    existing_row = conn.execute(
+        "SELECT id FROM bots WHERE source = ? LIMIT 1", (source,)
+    ).fetchone()
+    if existing_row and not force:
+        return {
+            "bot": get_bot(conn, existing_row["id"]),
+            "imported": False,
+            "reason": "already_imported",
+        }
+
+    if existing_row and force:
+        target_id = str(existing_row["id"])
+        bot = update_bot(
+            conn,
+            bots_root=root,
+            bot_id=target_id,
+            name=name,
+            agent=agent,
+            avatar=avatar,
+            color=raw.get("color") if isinstance(raw.get("color"), str) else None,
+        )
+        db_persona_args: dict[str, str | None] = {}
+        if os.path.isfile(os.path.join(odir, "SOUL.md")):
+            db_persona_args["soul"] = soul
+        if os.path.isfile(os.path.join(odir, "MEMORY.md")):
+            db_persona_args["memory"] = memory
+        if db_persona_args:
+            write_persona(conn, bots_root=root, bot_id=target_id, **db_persona_args)
+        bdir = os.path.join(root, target_id)
+        _copy_dir_contents(os.path.join(odir, "skills"), os.path.join(bdir, "skills"))
+        _copy_dir_contents(os.path.join(odir, "memory"), os.path.join(bdir, "memory"))
+        write_bot_home(root, get_bot(conn, target_id) or bot)
+        return {"bot": get_bot(conn, target_id), "imported": True, "updated": True}
+
+    existing_ids = {r["id"] for r in conn.execute("SELECT id FROM bots").fetchall()}
+    chosen_id = (
+        orca_id
+        if (BOT_ID_RE.match(orca_id) and orca_id not in existing_ids)
+        else slugify_bot_id(orca_id, existing_ids)
+    )
+    bot = create_bot(
+        conn,
+        bots_root=root,
+        bot_id=chosen_id,
+        name=name,
+        template_id="custom",
+        agent=agent,
+        machine=None,
+        model=None,
+        effort=None,
+        avatar=avatar,
+        color=raw.get("color") if isinstance(raw.get("color"), str) else None,
+        soul=soul or None,
+        memory=memory or None,
+        source=source,
+    )
+    target_id = bot["id"]
+    bdir = os.path.join(root, target_id)
+    _copy_dir_contents(os.path.join(odir, "skills"), os.path.join(bdir, "skills"))
+    _copy_dir_contents(os.path.join(odir, "memory"), os.path.join(bdir, "memory"))
+    write_bot_home(root, bot)
+    return {"bot": get_bot(conn, target_id), "imported": True, "updated": False}

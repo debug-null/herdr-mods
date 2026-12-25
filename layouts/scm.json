@@ -152,6 +152,21 @@
           "window_drag": true
         },
         {
+          "id": "bot-topbar",
+          "type": "block",
+          "content": {
+            "mod": "bot-chat",
+            "props": {
+              "mode": "topbar"
+            }
+          },
+          "size": {
+            "px": 42
+          },
+          "window_drag": true,
+          "hidden": true
+        },
+        {
           "id": "work-body",
           "type": "row",
           "children": [
@@ -183,6 +198,17 @@
                   "lone": true
                 }
               }
+            },
+            {
+              "id": "bot-workspace",
+              "type": "block",
+              "content": {
+                "mod": "bot-chat",
+                "props": {
+                  "mode": "workspace"
+                }
+              },
+              "hidden": true
             },
             {
               "id": "panel",
@@ -232,6 +258,16 @@
                       "type": "block",
                       "content": {
                         "mod": "image-annotate"
+                      }
+                    },
+                    {
+                      "id": "bot-inspector",
+                      "type": "block",
+                      "content": {
+                        "mod": "bot-chat",
+                        "props": {
+                          "mode": "inspector"
+                        }
                       }
                     }
                   ],

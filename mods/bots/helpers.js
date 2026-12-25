@@ -3,7 +3,39 @@
 
 export const BOTS_VERSION_KEY = "bots.version";
 export const BOTS_SPACES_KEY = "bots.spaces";
+export const BOTS_UI_KEY = "bots.ui";
+export const BOTS_PREV_PANEL_KEY = "bots.prev_panel";
 export const SHELF_NODE_ID = "bots-shelf";
+
+export const INSPECTOR_TABS = ["home", "soul", "connectors", "chats", "files", "settings"];
+
+export const MASCOT_CODES = [
+  "A1", "B1", "D1", "E1", "F1", "G1", "H1", "H2", "I1", "J1",
+  "K2", "L2", "M1", "N1", "O1", "P3", "Q1", "R3", "S2", "T1",
+];
+
+export function mascotPath(avatar) {
+  const m = /^mascot:([A-Z][0-9])$/.exec(String(avatar || "").trim());
+  return m && MASCOT_CODES.includes(m[1]) ? `mods/bots/mascots/${m[1]}.svg` : null;
+}
+
+export function normalizeBotUi(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const tab = INSPECTOR_TABS.includes(r.tab) ? r.tab : "home";
+  const soulSub = ["soul", "memory", "skills"].includes(r.soulSub) ? r.soulSub : "soul";
+  return {
+    active: Boolean(r.active && r.botId),
+    botId: r.botId ? String(r.botId) : null,
+    chatId: r.chatId ? String(r.chatId) : null,
+    tab,
+    soulSub,
+    soulEdit: Boolean(r.soulEdit),
+    surface: r.surface === "terminal" ? "terminal" : "chat",
+    rightOpen: r.rightOpen !== false,
+    spaceId: r.spaceId ? String(r.spaceId) : null,
+    v: Number(r.v || 0),
+  };
+}
 
 export const BOT_PALETTE = [
   "#3B82F6",
@@ -51,11 +83,11 @@ export function formatBotAge(tsMs, nowMs = Date.now()) {
   return `${Math.floor(hr / 24)}d`;
 }
 
-export function computeBotsShelfPx({ open = true, count = 0, collapsedRail = false } = {}) {
+export function computeBotsShelfPx({ open = true, count = 0, subRows = 0, collapsedRail = false } = {}) {
   const HEADER_H = 36;
   if (collapsedRail || !open || count <= 0) return HEADER_H;
-  // 36px header + 8px vertical pad + 42px per two-line executive bot row, capped at 210px
-  return Math.min(210, HEADER_H + 8 + count * 42);
+  // 36px header + 8px vertical pad + 48px Orca card rows + 28px nested subthread rows, capped at 360px
+  return Math.min(360, HEADER_H + 8 + count * 48 + Math.max(0, Number(subRows) || 0) * 28);
 }
 
 export function deriveBotRuntimeState(

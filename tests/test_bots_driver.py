@@ -368,6 +368,76 @@ class BotsDriverTests(unittest.TestCase):
             )
             self.assertEqual(py39.returncode, 0, py39.stderr)
 
+    def test_cli_orca_import_connectors_tidy_and_prefs(self):
+        env = os.environ.copy()
+        env["HERDR_APP_HOME"] = self.home
+        env["HERDR_ORCA_BOTS_ROOT"] = os.path.join(self.home, ".orca", "bots")
+        orca_src = os.path.join(self.home, ".orca", "bots", "codebridge")
+        os.makedirs(os.path.join(orca_src, "skills", "research"), exist_ok=True)
+        os.makedirs(os.path.join(orca_src, "memory"), exist_ok=True)
+        with open(os.path.join(orca_src, "bot.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": "u1", "name": "天问", "agent": "claude", "avatar": "mascot:N1"}, f, ensure_ascii=False)
+        with open(os.path.join(orca_src, "SOUL.md"), "w", encoding="utf-8") as f:
+            f.write("# 天问\n\n你好\n")
+        with open(os.path.join(orca_src, "MEMORY.md"), "w", encoding="utf-8") as f:
+            f.write("# MEMORY\n- 事实一\n- 事实一\n")
+        with open(os.path.join(orca_src, "skills", "research", "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: research\ndescription: 深度研究\n---\n")
+
+        def run_cli(*args, stdin=None):
+            return subprocess.run(
+                [sys.executable, CLI_PATH, *args],
+                input=stdin,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+
+        lst = run_cli("orca-list", "--json")
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        items = json.loads(lst.stdout)
+        self.assertEqual(items[0]["id"], "codebridge")
+
+        imp = run_cli("import-orca", "codebridge", "--json")
+        self.assertEqual(imp.returncode, 0, imp.stderr)
+        self.assertEqual(json.loads(imp.stdout)["bot"]["name"], "天问")
+
+        shown = run_cli("show", "codebridge", "--json")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        detail = json.loads(shown.stdout)
+        self.assertEqual(detail["skills"][0]["name"], "research")
+        self.assertEqual(detail["connectors"], [])
+
+        added = run_cli(
+            "connector-add", "codebridge", "--kind", "webhook", "--name", "告警 Webhook",
+            "--status", "connected", "--detail", "接收夜鹰告警", "--json",
+        )
+        self.assertEqual(added.returncode, 0, added.stderr)
+        conn = json.loads(added.stdout)
+        upd = run_cli("connector-update", conn["id"], "--status", "disabled", "--json")
+        self.assertEqual(upd.returncode, 0, upd.stderr)
+        self.assertEqual(json.loads(upd.stdout)["status"], "disabled")
+        rm = run_cli("connector-remove", conn["id"], "--json")
+        self.assertEqual(rm.returncode, 0, rm.stderr)
+
+        tidied = run_cli("tidy-memory", "codebridge", "--json")
+        self.assertEqual(tidied.returncode, 0, tidied.stderr)
+        self.assertEqual(json.loads(tidied.stdout)["removed"], 1)
+
+        pref = run_cli("update", "codebridge", "--look-around", "off", "--tidy-memory", "off", "--json")
+        self.assertEqual(pref.returncode, 0, pref.stderr)
+        pb = json.loads(pref.stdout)
+        self.assertFalse(pb["look_around_on"])
+        self.assertFalse(pb["tidy_memory_on"])
+
+        # show --chat returns per-chat cached transcript
+        bot = json.loads(run_cli("show", "codebridge", "--json").stdout)["bot"]
+        chat_id = bot["active_chat_id"]
+        cached = run_cli("show", "codebridge", "--chat", chat_id, "--json")
+        self.assertEqual(cached.returncode, 0, cached.stderr)
+        self.assertIn("cached", json.loads(cached.stdout))
+
 
 if __name__ == "__main__":
     unittest.main()

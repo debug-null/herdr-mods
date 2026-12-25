@@ -109,21 +109,25 @@ def cmd_bundle(_args: argparse.Namespace) -> int:
 def cmd_show(args: argparse.Namespace) -> int:
     conn = db.open_db()
     try:
-        bot = db.get_bot(conn, args.bot_id)
-        if not bot:
-            sys.stderr.write(f"herdr-bot: 未找到 Bot {args.bot_id}\n")
-            return 1
-        persona = db.read_persona(bot_id=args.bot_id)
-        active_cid = bot["active_chat_id"]
-        cached = db.get_transcript_cache(conn, active_cid)
+        detail = db.get_bot_detail(conn, args.bot_id)
+        bot = detail["bot"]
+        cid = getattr(args, "chat", None) or bot["active_chat_id"]
+        cached = db.get_transcript_cache(conn, cid)
+    except KeyError:
+        sys.stderr.write(f"herdr-bot: 未找到 Bot {args.bot_id}\n")
+        return 1
     finally:
         conn.close()
     return _emit(
         {
             "bot": bot,
-            "persona": persona,
+            "persona": detail["persona"],
             "cached": cached,
             "templates": templates.list_templates(),
+            "connectors": detail["connectors"],
+            "skills": detail["skills"],
+            "memoryFiles": detail["memoryFiles"],
+            "files": detail["files"],
         },
         True,
     )
@@ -165,11 +169,140 @@ def cmd_update(args: argparse.Namespace) -> int:
             avatar=args.avatar,
             color=args.color,
             machine=args.machine if args.machine is not None else "__UNSET__",
+            look_around_on=(
+                None if args.look_around is None else args.look_around == "on"
+            ),
+            tidy_memory_on=(
+                None if args.tidy_memory is None else args.tidy_memory == "on"
+            ),
         )
     finally:
         conn.close()
     _bump_ui()
     return _emit(bot, True)
+
+
+def cmd_orca_list(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        items = db.list_orca_bots(conn, orca_root=args.orca_root)
+    finally:
+        conn.close()
+    return _emit(items, True)
+
+
+def cmd_import_orca(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        res = db.import_orca_bot(
+            conn,
+            args.orca_id,
+            orca_root=args.orca_root,
+            force=bool(args.force),
+        )
+    except (ValueError, KeyError) as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(res, True)
+
+
+def cmd_import_orca_all(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    results = []
+    try:
+        items = db.list_orca_bots(conn, orca_root=args.orca_root)
+        for item in items:
+            if item.get("imported_bot_id") and not args.force:
+                results.append(
+                    {
+                        "id": item["id"],
+                        "imported": False,
+                        "bot": db.get_bot(conn, item["imported_bot_id"]),
+                    }
+                )
+                continue
+            try:
+                res = db.import_orca_bot(
+                    conn,
+                    item["id"],
+                    orca_root=args.orca_root,
+                    force=bool(args.force),
+                )
+                results.append({"id": item["id"], **res})
+            except (ValueError, KeyError) as exc:
+                results.append({"id": item["id"], "imported": False, "error": str(exc)})
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(results, True)
+
+
+def cmd_connector_add(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        conn_obj = db.add_connector(
+            conn,
+            bot_id=args.bot_id,
+            kind=args.kind,
+            name=args.name,
+            status=args.status or "connected",
+            detail=args.detail,
+            how=args.how,
+        )
+    except KeyError as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(conn_obj, True)
+
+
+def cmd_connector_update(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        conn_obj = db.update_connector(
+            conn,
+            args.connector_id,
+            status=args.status,
+            detail=args.detail,
+            how=args.how,
+            name=args.name,
+        )
+    except KeyError as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(conn_obj, True)
+
+
+def cmd_connector_remove(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        ok = db.remove_connector(conn, args.connector_id)
+    finally:
+        conn.close()
+    if ok:
+        _bump_ui()
+    return _emit({"ok": ok}, True)
+
+
+def cmd_tidy_memory(args: argparse.Namespace) -> int:
+    conn = db.open_db()
+    try:
+        res = db.tidy_memory(conn, args.bot_id)
+    except KeyError as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+    _bump_ui()
+    return _emit(res, True)
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
@@ -432,6 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_sh = sub.add_parser("show")
     sp_sh.add_argument("bot_id")
+    sp_sh.add_argument("--chat")
     sp_sh.add_argument("--json", action="store_true")
     sp_sh.set_defaults(func=cmd_show)
 
@@ -459,6 +593,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_up.add_argument("--effort")
     sp_up.add_argument("--avatar")
     sp_up.add_argument("--color")
+    sp_up.add_argument("--look-around", choices=["on", "off"])
+    sp_up.add_argument("--tidy-memory", choices=["on", "off"])
     sp_up.add_argument("--json", action="store_true")
     sp_up.set_defaults(func=cmd_update)
 
@@ -526,6 +662,53 @@ def build_parser() -> argparse.ArgumentParser:
     sp_lt.add_argument("bot_id")
     sp_lt.add_argument("--chat")
     sp_lt.set_defaults(func=cmd_local_transcript)
+
+    sp_ol = sub.add_parser("orca-list")
+    sp_ol.add_argument("--orca-root")
+    sp_ol.add_argument("--json", action="store_true")
+    sp_ol.set_defaults(func=cmd_orca_list)
+
+    sp_io = sub.add_parser("import-orca")
+    sp_io.add_argument("orca_id")
+    sp_io.add_argument("--orca-root")
+    sp_io.add_argument("--force", action="store_true")
+    sp_io.add_argument("--json", action="store_true")
+    sp_io.set_defaults(func=cmd_import_orca)
+
+    sp_ioa = sub.add_parser("import-orca-all")
+    sp_ioa.add_argument("--orca-root")
+    sp_ioa.add_argument("--force", action="store_true")
+    sp_ioa.add_argument("--json", action="store_true")
+    sp_ioa.set_defaults(func=cmd_import_orca_all)
+
+    sp_ca = sub.add_parser("connector-add")
+    sp_ca.add_argument("bot_id")
+    sp_ca.add_argument("--kind", required=True)
+    sp_ca.add_argument("--name")
+    sp_ca.add_argument("--status")
+    sp_ca.add_argument("--detail")
+    sp_ca.add_argument("--how")
+    sp_ca.add_argument("--json", action="store_true")
+    sp_ca.set_defaults(func=cmd_connector_add)
+
+    sp_cu = sub.add_parser("connector-update")
+    sp_cu.add_argument("connector_id")
+    sp_cu.add_argument("--status")
+    sp_cu.add_argument("--detail")
+    sp_cu.add_argument("--how")
+    sp_cu.add_argument("--name")
+    sp_cu.add_argument("--json", action="store_true")
+    sp_cu.set_defaults(func=cmd_connector_update)
+
+    sp_cr2 = sub.add_parser("connector-remove")
+    sp_cr2.add_argument("connector_id")
+    sp_cr2.add_argument("--json", action="store_true")
+    sp_cr2.set_defaults(func=cmd_connector_remove)
+
+    sp_tm = sub.add_parser("tidy-memory")
+    sp_tm.add_argument("bot_id")
+    sp_tm.add_argument("--json", action="store_true")
+    sp_tm.set_defaults(func=cmd_tidy_memory)
 
     return p
 

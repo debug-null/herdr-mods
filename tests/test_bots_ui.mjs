@@ -1,14 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  BOTS_UI_KEY,
   arrangeSidebarBots,
   computeBotsShelfPx,
   deriveBotRuntimeState,
+  mascotPath as botsMascotPath,
+  normalizeBotUi,
 } from "../mods/bots/helpers.js";
 import {
+  CONNECTOR_CATALOG,
+  appendMemoryFact,
+  connectorMeta,
   formatToolSummaryChip,
   groupMessagesWithDayDividers,
+  mascotPath as chatMascotPath,
+  parseMemoryFacts,
   reconcilePendingMessages,
+  removeMemoryFactByIndex,
 } from "../mods/bot-chat/helpers.js";
 import {
   buildBotHcRunArgs,
@@ -19,13 +28,74 @@ import { filterNonBotAgents } from "../mods/agents/helpers.js";
 
 const NOW = 1_798_205_000_000;
 
-test("computeBotsShelfPx stays 36px when folded or empty, and caps expanded height at 210px", () => {
+test("computeBotsShelfPx sizes Orca 48px rows, 28px nested subthreads, and caps expanded height at 360px", () => {
   assert.equal(computeBotsShelfPx({ open: false, count: 3, collapsedRail: false }), 36);
   assert.equal(computeBotsShelfPx({ open: true, count: 0, collapsedRail: false }), 36);
-  assert.equal(computeBotsShelfPx({ open: true, count: 1, collapsedRail: false }), 86);
-  assert.equal(computeBotsShelfPx({ open: true, count: 2, collapsedRail: false }), 128);
-  assert.equal(computeBotsShelfPx({ open: true, count: 10, collapsedRail: false }), 210);
+  assert.equal(computeBotsShelfPx({ open: true, count: 1, collapsedRail: false }), 92);
+  assert.equal(computeBotsShelfPx({ open: true, count: 2, collapsedRail: false }), 140);
+  assert.equal(
+    computeBotsShelfPx({ open: true, count: 2, subRows: 2, collapsedRail: false }),
+    196,
+  );
+  assert.equal(computeBotsShelfPx({ open: true, count: 10, collapsedRail: false }), 360);
   assert.equal(computeBotsShelfPx({ open: true, count: 3, collapsedRail: true }), 36);
+});
+
+test("mascotPath resolves Orca mascot avatars and normalizeBotUi sanitizes shared state", () => {
+  assert.equal(botsMascotPath("mascot:N1"), "mods/bots/mascots/N1.svg");
+  assert.equal(chatMascotPath("mascot:K2"), "mods/bots/mascots/K2.svg");
+  assert.equal(botsMascotPath("crown"), null);
+  assert.equal(botsMascotPath("mascot:ZZ"), null);
+
+  const empty = normalizeBotUi(undefined);
+  assert.equal(empty.active, false);
+  assert.equal(empty.tab, "home");
+  assert.equal(empty.surface, "chat");
+  assert.equal(empty.rightOpen, true);
+
+  const clean = normalizeBotUi({
+    active: true,
+    botId: "codebridge",
+    chatId: "home-codebridge",
+    tab: "bogus",
+    soulSub: "memory",
+    soulEdit: true,
+    surface: "nope",
+    rightOpen: false,
+    v: 123,
+  });
+  assert.equal(clean.active, true);
+  assert.equal(clean.botId, "codebridge");
+  assert.equal(clean.tab, "home");
+  assert.equal(clean.soulSub, "memory");
+  assert.equal(clean.soulEdit, true);
+  assert.equal(clean.surface, "chat");
+  assert.equal(clean.rightOpen, false);
+  assert.equal(BOTS_UI_KEY, "bots.ui");
+});
+
+test("memory fact helpers parse, append, dedupe and remove bullets cleanly", () => {
+  const md = "# MEMORY\n\n- 事实 A\n- 事实 B\n* 星号事实\n";
+  assert.deepEqual(parseMemoryFacts(md), ["事实 A", "事实 B", "星号事实"]);
+
+  const added = appendMemoryFact(md, "事实 C");
+  assert.deepEqual(parseMemoryFacts(added), ["事实 A", "事实 B", "星号事实", "事实 C"]);
+  // Duplicate append is a no-op
+  assert.equal(appendMemoryFact(added, "事实 A"), added);
+  // Empty memory seeds a MEMORY heading
+  assert.equal(appendMemoryFact("", "第一条"), "# MEMORY\n- 第一条\n");
+
+  const removed = removeMemoryFactByIndex(md, 1);
+  assert.deepEqual(parseMemoryFacts(removed), ["事实 A", "星号事实"]);
+});
+
+test("connector catalog provides Orca-style external channels", () => {
+  const ids = CONNECTOR_CATALOG.map((c) => c.id);
+  for (const id of ["feishu", "telegram", "wecom", "slack", "github", "webhook"]) {
+    assert.ok(ids.includes(id), id);
+  }
+  assert.match(connectorMeta("feishu").name, /飞书/);
+  assert.match(connectorMeta("telegram").name, /Telegram/i);
 });
 
 test("deriveBotRuntimeState detects blocked, working, unread, resting, and remote offline states", () => {

@@ -10,7 +10,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 
 | 模块 | 说明 | 快捷入口 |
 |---|---|---|
-| `mods/bots` + `mods/bot-chat` | **跨机常驻个人 Bot 系统（Orca 风格）**：拥有独立 `SOUL.md` 人设与 `MEMORY.md` 长期记忆的跨机数字幕僚（支持本机与 SSH 远端，底层兼容 OpenCode / Claude / Devin / OMP / Codex / Pi）；左侧栏最顶部可折叠状态抽屉 + 可拖拽常驻悬浮聊天窗（多话题切换、工具折叠芯片、权限内联审批与内置人设编辑器），后台无痕常驻零终端泄漏 | 左侧栏最上方 `Bots` · `⌘⇧M` |
+| `mods/bots` + `mods/bot-chat` | **跨机常驻个人 Bot 系统（Orca 三栏工作台）**：点击左栏 Bot 即进入「中间原生多话题对话画布 + 最右侧 Bot 专属边栏」，支持本机与 SSH 远端（OpenCode / Claude / Devin / OMP / Codex / Pi）；中间画布含 `主聊天 / 支线聊天` 标签、可折叠工具调用步骤卡、`blocked` 权限内联审批、大输入托盘与一键切换「原生对话 / 底层终端」；右侧 42px 活动栏提供 **主页（待处理 / 人设与记忆概览 / 连接器 / 定时巡视与整理记忆）· 灵魂与记忆（`SOUL.md` 阅读/编辑保存、`MEMORY.md` 事实添加与忘记、技能）· 连接器（飞书 / Telegram / 企业微信 / Slack / GitHub / Webhook 配置管理）· 全部聊天 · Bot 目录文件预览 · 设置（20 个真实 Orca 吉祥物、Agent 切换、巡视与记忆维护开关、删除）**；支持从 `~/.orca/bots` 一键非破坏性导入现有 Orca Bot（`SOUL.md` / `MEMORY.md` / `memory/` / `skills/`） | 左侧栏最上方 `Bots` · `⌘⇧M` |
 | `mods/board` + `mods/board-entry` | **5 列项目看板（Trello 风格）**：灵感池 → 待开发 → 进行中 → 待验收 → 已完成；支持 GPU 弹簧物理拖拽跨列与排序、宽/半屏(3+2 网格)/窄屏自适应、行内回车极速建卡、实时同步活跃 Agent 会话、一键「立即/定时派给 Agent」 | 左侧栏顶部 `Board` · `⌘⇧K` 打开 · `⌘⇧I` 全局闪记 |
 | `mods/sched` + `mods/sched-entry` | **后台定时任务系统**：常驻 `herdr-core` 引擎（关窗照跑）、支持 Shell / 发消息 / 启动新 Agent、12 条运行历史与输出查看、内置命令速查弹窗、常驻侧栏 Toast 告警 | 左侧栏底部 `定时` · `⌘⇧J` |
 | `mods/mobile-relay` + `mods/mobile-relay-entry` | **Mobile Relay 状态与启动器**：与 `定时` 并排收紧在左侧栏底部一行 | 左侧栏底部 `Relay` |

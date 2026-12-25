@@ -136,6 +136,7 @@ export default class Tabs extends View {
 
   // Remember the active side panel per space and migrate legacy "changes" -> "files" (changes subtab)
   syncPanel(space, panel, body, enabled) {
+    if (shared("bots.ui")?.active) return;
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
     if (space.id !== this.space) {
