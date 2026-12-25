@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createController } from "../mods/archive/controller.js";
+import { buildRemoteSyncCommands, createController } from "../mods/archive/controller.js";
 
 function makeHarness(overrides = {}) {
   let now = 1_700_000_000_000;
@@ -567,4 +567,40 @@ test("syncLiveCache does not memoize fallback shell when resolveTerminals reject
   assert.equal(live.t1.agent, "opencode");
   assert.equal(live.t1.session_id, "ses_1");
 });
+
+test("restoreArchive refuses already-restored or discarded archive", async () => {
+  const h = makeHarness();
+  h.state.archivesDb.set("ar_done", {
+    id: "ar_done",
+    kind: "tab",
+    machine: null,
+    space_id: "sp1",
+    space_name: "herdr-mods",
+    title: "already restored",
+    state: "restored",
+    terminals: [],
+  });
+  h.state.archivesDb.set("ar_disc", {
+    id: "ar_disc",
+    kind: "tab",
+    machine: null,
+    space_id: "sp1",
+    space_name: "herdr-mods",
+    title: "discarded",
+    state: "discarded",
+    terminals: [],
+  });
+
+  await assert.rejects(() => h.ctrl.restoreArchive("ar_done"), /已恢复/);
+  await assert.rejects(() => h.ctrl.restoreArchive("ar_disc"), /已丢弃/);
+  assert.equal(h.hcCalls.filter((c) => c[0] === "run").length, 0);
+});
+
+test("buildRemoteSyncCommands supports both Linux and macOS sha256 and base64 flags", () => {
+  const cmds = buildRemoteSyncCommands('"$HOME/.config/herdr-app/archive/resolve.py"', "YWJj");
+  assert.match(cmds.hashCmd, /sha256sum/);
+  assert.match(cmds.hashCmd, /shasum -a 256/);
+  assert.match(cmds.writeCmd, /base64 -d/);
+});
+
 

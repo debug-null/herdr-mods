@@ -327,8 +327,9 @@ def create_archive(
                       last_exit_at, exit_reason, last_argv_json, updated_at
                     ) VALUES (?, ?, ?, 'archived', ?, ?, ?, 'archived', ?, ?)
                     ON CONFLICT(host, agent, session_id) DO UPDATE SET
-                      state = CASE WHEN session_lifecycle.state = 'deleted' THEN 'deleted' ELSE 'archived' END,
+                      state = 'archived',
                       archive_id = excluded.archive_id,
+                      deleted_at = NULL,
                       cwd = COALESCE(excluded.cwd, session_lifecycle.cwd),
                       last_exit_at = excluded.last_exit_at,
                       exit_reason = 'archived',

@@ -26,6 +26,7 @@ import {
 import {
   SCRIPT_SYNC_KEY,
   VERSION_KEY,
+  buildRemoteSyncCommands,
   createController,
   shQuote,
 } from "./controller.js";
@@ -48,10 +49,7 @@ async function ensureRemoteResolveScript(machine) {
 
   const remote = await exec(
     "sh",
-    [
-      "-lc",
-      `f=${REMOTE_RESOLVE_EXPR}; test -f "$f" && shasum -a 256 "$f" | awk '{print $1}' || true`,
-    ],
+    ["-lc", buildRemoteSyncCommands(REMOTE_RESOLVE_EXPR, "").hashCmd],
     { on: machine },
   ).catch(() => null);
   if (String(remote?.stdout || "").trim() === hash) {
@@ -64,10 +62,7 @@ async function ensureRemoteResolveScript(machine) {
   if (!payload) return;
   const write = await exec(
     "sh",
-    [
-      "-lc",
-      `mkdir -p "$(dirname ${REMOTE_RESOLVE_EXPR})" && printf %s ${shQuote(payload)} | base64 -D > ${REMOTE_RESOLVE_EXPR}.tmp && mv ${REMOTE_RESOLVE_EXPR}.tmp ${REMOTE_RESOLVE_EXPR}`,
-    ],
+    ["-lc", buildRemoteSyncCommands(REMOTE_RESOLVE_EXPR, payload).writeCmd],
     { on: machine, timeout: 60000 },
   ).catch(() => null);
   if (write?.code === 0) {

@@ -195,6 +195,18 @@ class ArchiveDbTests(unittest.TestCase):
         self.assertEqual(lf[0]["state"], "live")
         self.assertIsNone(lf[0]["archive_id"])
 
+    def test_rearchiving_previously_tombstoned_session_clears_tombstone(self):
+        db.set_tombstone(self.conn, "local", "opencode", "ses_demo_001", deleted=True)
+        self.assertEqual(db.list_lifecycle(self.conn)[0]["state"], "deleted")
+
+        rec = db.create_archive(
+            self.conn, self._sample_archive("ar_reborn"), self._sample_terminals()
+        )
+        lf = db.list_lifecycle(self.conn)[0]
+        self.assertEqual(lf["state"], "archived")
+        self.assertIsNone(lf["deleted_at"])
+        self.assertEqual(lf["archive_id"], rec["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

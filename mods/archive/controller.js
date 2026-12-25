@@ -38,6 +38,13 @@ export function buildResumeShellWrapper(resumeCmd) {
   return ["sh", "-lc", `sh_bin="\${SHELL:-/bin/zsh}"; exec "$sh_bin" -lic ${shQuote(inner)}`];
 }
 
+export function buildRemoteSyncCommands(remoteFileExpr, b64Payload) {
+  return {
+    hashCmd: `f=${remoteFileExpr}; test -f "$f" && (shasum -a 256 "$f" 2>/dev/null || sha256sum "$f") | awk '{print $1}' || true`,
+    writeCmd: `mkdir -p "$(dirname ${remoteFileExpr})" && printf %s ${shQuote(b64Payload)} | (base64 -d 2>/dev/null || base64 -D) > ${remoteFileExpr}.tmp && mv ${remoteFileExpr}.tmp ${remoteFileExpr}`,
+  };
+}
+
 export function createController(deps) {
   const now = () => (deps.now ? deps.now() : Date.now());
   const sleep = (ms) => (deps.sleep ? deps.sleep(ms) : new Promise((r) => setTimeout(r, ms)));
@@ -437,6 +444,12 @@ export function createController(deps) {
   async function restoreArchive(archiveId) {
     return enqueue(`restore:${archiveId}`, async () => {
       const rec = await deps.cli(["show", archiveId, "--json"]);
+      if (rec.state === "restored") {
+        throw new Error(`归档「${rec.title}」已恢复，无需重复执行`);
+      }
+      if (rec.state === "discarded") {
+        throw new Error(`归档「${rec.title}」已丢弃，无法恢复`);
+      }
       const m = rec.machine ?? null;
       if (!machineReady(m)) {
         throw new Error(`机器 ${m || "本机"} 尚未连接或未就绪`);
