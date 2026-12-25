@@ -95,16 +95,42 @@ async function submoduleFlags(git) {
   return out;
 }
 
+const isExecBusy = (err) => /execs are running already|exec.*busy/i.test(String(err?.message ?? err));
+
+// herdr.exec caps concurrent calls; retry briefly instead of failing a whole refresh
+// when another agent is using the command slots at the same time.
+async function execRetry(cmd, args, opts = {}, tries = 6) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await exec(cmd, args, opts);
+      if (r && (r.code === 0 || !isExecBusy(r.stderr || r.stdout || ""))) return r;
+      last = new Error(r?.stderr || r?.stdout || "exec failed");
+    } catch (e) {
+      last = e;
+      if (!isExecBusy(e)) throw e;
+    }
+    if (i < tries - 1) {
+      const ms = 120 * (i + 1);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    }
+  }
+  throw last;
+}
+
 // Discover nested git repos (both .git directories and .git submodule/worktree files) up to 2 levels under cwd.
 async function scanSubRepos(cwd, on) {
   const script = [
     'ROOT="$1"',
+    'cd "$ROOT" 2>/dev/null || exit 0',
+    'ROOT=$(pwd -P)',
+    'printf "%s\\n" "$ROOT"',
     'n=0',
     'check() {',
     '  d="$1"',
     '  [ -d "$d" ] && [ ! -L "$d" ] || return',
     '  base=${d##*/}',
-    '  case "$base" in .git|node_modules|dist|build|target|.next|.venv|venv|vendor|.cache|__pycache__|Pods|.venv) return ;; esac',
+    '  case "$base" in .git|node_modules|dist|build|target|.next|.venv|venv|vendor|.cache|__pycache__|Pods) return ;; esac',
     '  if [ -e "$d/.git" ]; then',
     '    printf "%s\\n" "$d"',
     '    n=$((n+1))',
@@ -121,29 +147,35 @@ async function scanSubRepos(cwd, on) {
     'done',
     'exit 0',
   ].join("\n");
-  const r = await exec("sh", ["-c", script, "scan-repos", cwd], { on, timeout: 8000 }).catch(() => null);
-  if (!r || r.code !== 0) return [];
-  return (r.stdout || "")
+  const r = await execRetry("sh", ["-c", script, "scan-repos", cwd], { on, timeout: 8000 }).catch(() => null);
+  if (!r || r.code !== 0) return { root: cwd, dirs: [] };
+  const lines = (r.stdout || "")
     .split("\n")
     .map((s) => s.trim().replace(/\/+$/, ""))
     .filter(Boolean);
+  return { root: lines.shift() || cwd, dirs: lines };
 }
 
 async function fetchSingleRepo(repoRoot, { on, relPrefix = "", isPrimary = false, isSubmodule = false } = {}) {
   const cleanRoot = repoRoot.replace(/\/+$/, "");
-  const git = (args) => exec("git", [...READ, ...args], { cwd: cleanRoot, on });
+  const git = (args) => execRetry("git", [...READ, ...args], { cwd: cleanRoot, on });
+  // An uninitialized submodule directory has no .git of its own, so git would
+  // silently resolve it to the parent repo; only accept real repo roots.
+  const prefix = await git(["rev-parse", "--show-prefix"]);
+  if (prefix.code !== 0 || prefix.stdout.trim() !== "") return null;
   const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
   if (status.code !== 0) return null;
 
-  const [head, stagedNum, workNum, links, pointers, br, ab] = await Promise.all([
-    git(["rev-parse", "--verify", "HEAD"]),
-    git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
-    git(["diff", "--numstat", "-z", "--no-renames"]),
-    gitlinks(git),
-    submoduleFlags(git),
-    git(["branch", "--show-current"]),
-    git(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
-  ]);
+  const tasks = [
+    () => git(["rev-parse", "--verify", "HEAD"]),
+    () => git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+    () => git(["diff", "--numstat", "-z", "--no-renames"]),
+    () => gitlinks(git),
+    () => submoduleFlags(git),
+    () => git(["branch", "--show-current"]),
+    () => git(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
+  ];
+  const [head, stagedNum, workNum, links, pointers, br, ab] = await mapPool(tasks, 3, (fn) => fn());
 
   const stagedStats = numstats(stagedNum);
   const workStats = numstats(workNum);
@@ -247,6 +279,9 @@ export function buildStatusIndex(repos) {
     const inner = nestedRoots.filter((nestedRoot) => nestedRoot.startsWith(repo.root + "/"));
     const rows = inner.length
       ? [...repo.staged, ...repo.files].filter((row) => {
+          // A gitlink pointer belongs to the outer repo even though its path is
+          // the nested repo's root; only real inner rows are owned by the nested repo.
+          if (row.gitlink) return true;
           const abs = row.absPath.replace(/\/+$/, "");
           return !inner.some((nestedRoot) => abs === nestedRoot || abs.startsWith(nestedRoot + "/"));
         })
@@ -305,37 +340,48 @@ async function mapPool(items, limit, fn) {
 
 export async function fetchScmState({ cwd, on }) {
   const cleanCwd = (cwd || "").replace(/\/+$/, "");
-  const [top, scanned] = await Promise.all([
-    exec("git", ["rev-parse", "--show-toplevel"], { cwd: cleanCwd, on }).catch(() => ({ code: 1 })),
+  const [top, scan] = await Promise.all([
+    execRetry("git", ["rev-parse", "--show-toplevel"], { cwd: cleanCwd, on }).catch(() => ({ code: 1 })),
     scanSubRepos(cleanCwd, on),
   ]);
 
   const outerRoot = top.code === 0 ? top.stdout.trim().replace(/\/+$/, "") : null;
+  const baseRoot = outerRoot || scan.root || cleanCwd;
   const seen = new Set();
   const specs = [];
+  const relFor = (root) => {
+    const clean = root.replace(/\/+$/, "");
+    if (baseRoot && clean.startsWith(baseRoot + "/")) return clean.slice(baseRoot.length + 1);
+    return clean.split("/").pop() || clean;
+  };
+  const addSpec = (root, opts = {}) => {
+    const clean = root.replace(/\/+$/, "");
+    if (!clean || seen.has(clean)) return null;
+    seen.add(clean);
+    const spec = {
+      root: clean,
+      relPrefix: opts.relPrefix ?? relFor(clean),
+      isPrimary: Boolean(opts.isPrimary),
+      isSubmodule: Boolean(opts.isSubmodule),
+    };
+    specs.push(spec);
+    return spec;
+  };
 
-  if (outerRoot) {
-    seen.add(outerRoot);
-    specs.push({ root: outerRoot, relPrefix: "", isPrimary: true, isSubmodule: false });
-  }
+  if (outerRoot) addSpec(outerRoot, { relPrefix: "", isPrimary: true });
 
-  // Also explicitly discover gitlinks from outerRoot so submodules with `ignore=all` are never missed
+  // Explicitly discover gitlinks from outerRoot so submodules with `ignore=all`
+  // are never missed even when directory scanning is capped or skipped.
   if (outerRoot) {
-    const outerGit = (args) => exec("git", [...READ, ...args], { cwd: outerRoot, on });
+    const outerGit = (args) => execRetry("git", [...READ, ...args], { cwd: outerRoot, on });
     const links = await gitlinks(outerGit).catch(() => new Map());
     for (const subPath of links.keys()) {
-      const subAbs = `${outerRoot}/${subPath}`.replace(/\/+$/, "");
-      if (seen.has(subAbs)) continue;
-      seen.add(subAbs);
-      specs.push({ root: subAbs, relPrefix: subPath, isPrimary: false, isSubmodule: true });
+      addSpec(`${outerRoot}/${subPath}`, { relPrefix: subPath, isSubmodule: true });
     }
   }
 
-  for (const dir of scanned) {
-    if (seen.has(dir)) continue;
-    seen.add(dir);
-    const rel = dir.startsWith(cleanCwd + "/") ? dir.slice(cleanCwd.length + 1) : dir.split("/").pop();
-    specs.push({ root: dir, relPrefix: rel, isPrimary: false, isSubmodule: false });
+  for (const dir of scan.dirs) {
+    addSpec(dir, { isSubmodule: false });
   }
 
   if (!specs.length) {
@@ -358,7 +404,39 @@ export async function fetchScmState({ cwd, on }) {
     };
   }
 
-  const fetched = (await mapPool(specs, 4, (sp) => fetchSingleRepo(sp.root, { on, ...sp }))).filter(Boolean);
+  // Fetch in waves: every fetched repo's gitlinks are queued too, so nested
+  // submodules (submodule inside submodule / inside a nested repo) are found recursively.
+  const fetched = [];
+  let pending = specs.slice();
+  while (pending.length) {
+    const batch = pending;
+    pending = [];
+    const results = await mapPool(batch, 3, async (sp) => ({
+      repo: await fetchSingleRepo(sp.root, { on, ...sp }),
+    }));
+    for (const { repo } of results) {
+      if (!repo) continue;
+      fetched.push(repo);
+      for (const subPath of repo.links) {
+        const subAbs = `${repo.root}/${subPath}`.replace(/\/+$/, "");
+        if (seen.has(subAbs)) {
+          const existing = specs.find((sp) => sp.root === subAbs);
+          if (existing) existing.isSubmodule = true;
+          continue;
+        }
+        const added = addSpec(subAbs, { relPrefix: relFor(subAbs), isSubmodule: true });
+        if (added) pending.push(added);
+      }
+    }
+  }
+  const specByRoot = new Map(specs.map((sp) => [sp.root, sp]));
+  for (const repo of fetched) {
+    const sp = specByRoot.get(repo.root);
+    if (!sp) continue;
+    repo.isSubmodule = sp.isSubmodule;
+    repo.label = sp.relPrefix || repo.name;
+  }
+
   if (!fetched.length) {
     return {
       isRepo: false,
@@ -381,6 +459,7 @@ export async function fetchScmState({ cwd, on }) {
 
   // A nested repo owns its own files: drop rows from any outer repo that point at
   // the nested repo root itself (git reports it as `?? nested/`) or inside it.
+  // Gitlink pointer rows are the exception: they belong to the outer repo.
   const nestedRoots = fetched
     .map((r) => r.root)
     .filter((root) => fetched.some((other) => other.root !== root && root.startsWith(other.root + "/")));
@@ -389,6 +468,7 @@ export async function fetchScmState({ cwd, on }) {
       const inner = nestedRoots.filter((nr) => nr.startsWith(repo.root + "/"));
       if (!inner.length) continue;
       const owns = (row) => {
+        if (row.gitlink) return false;
         const abs = row.absPath.replace(/\/+$/, "");
         return inner.some((nr) => abs === nr || abs.startsWith(nr + "/"));
       };
@@ -1182,11 +1262,14 @@ function renderRepoSwitcher(host, t) {
   const active = host.activeRepo();
   return h_flex()
     .id("repo-switcher")
+    .h(37)
     .flex_none()
+    .w_full()
+    .min_w(0)
     .px(8)
-    .py(6)
     .gap(4)
     .items_center()
+    .overflow_x_scrollbar()
     .border_b_1()
     .border_color(t.border)
     .bg(t.chrome)
