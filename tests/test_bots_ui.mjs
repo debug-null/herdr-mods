@@ -5,6 +5,12 @@ import {
   computeBotsShelfPx,
   deriveBotRuntimeState,
 } from "../mods/bots/helpers.js";
+import {
+  formatToolSummaryChip,
+  groupMessagesWithDayDividers,
+  reconcilePendingMessages,
+} from "../mods/bot-chat/helpers.js";
+import { buildBotHcRunArgs } from "../mods/bot-chat/runtime.js";
 
 const NOW = 1_798_205_000_000;
 
@@ -108,3 +114,72 @@ test("arrangeSidebarBots ranks urgent bots first, and freezes row order while po
     ["a", "b", "c"],
   );
 });
+
+test("reconcilePendingMessages deduplicates optimistic bubble once transcript user turn lands", () => {
+  const baseTranscript = [
+    { id: "m1", role: "user", text: "第一句", tools: [], time: 1000 },
+    { id: "m2", role: "assistant", text: "回答一", tools: [], time: 2000 },
+  ];
+  const pending = [
+    { id: "p1", text: "帮我检查日志", sentAt: 3000, baseUserCount: 1 },
+    { id: "p2", text: "顺便看下配置", sentAt: 3500, baseUserCount: 1 },
+  ];
+
+  // Before transcript updates: both pending messages appear at the tail
+  const step1 = reconcilePendingMessages(baseTranscript, pending, 4000);
+  assert.equal(step1.merged.length, 4);
+  assert.equal(step1.remainingPending.length, 2);
+  assert.equal(step1.merged[2].pending, true);
+
+  // First pending message lands in transcript -> p1 is removed, p2 stays pending!
+  const nextTranscript = [
+    ...baseTranscript,
+    { id: "m3", role: "user", text: "帮我检查日志", tools: [], time: 3200 },
+  ];
+  const step2 = reconcilePendingMessages(nextTranscript, step1.remainingPending, 4500);
+  assert.equal(step2.merged.length, 4);
+  assert.equal(step2.remainingPending.length, 1);
+  assert.equal(step2.remainingPending[0].id, "p2");
+});
+
+test("formatToolSummaryChip and groupMessagesWithDayDividers format clean UI structures", () => {
+  const chip = formatToolSummaryChip([
+    { name: "Read", detail: "a.js" },
+    { name: "Read", detail: "b.js" },
+    { name: "Grep", detail: "foo" },
+    { name: "Bash", detail: "npm test" },
+    { name: "Edit", detail: "c.js" },
+  ]);
+  assert.equal(chip, "已调用 5 个工具 · Read, Grep, Bash…");
+
+  const grouped = groupMessagesWithDayDividers(
+    [
+      { id: "m1", role: "user", text: "昨天的问题", time: NOW - 86400_000 },
+      { id: "m2", role: "assistant", text: "今天的回答", time: NOW - 1000 },
+    ],
+    NOW,
+  );
+  assert.equal(grouped.filter((g) => g.kind === "day").length, 2);
+  assert.equal(grouped.filter((g) => g.kind === "msg").length, 2);
+});
+
+test("buildBotHcRunArgs constructs hidden cross-machine hc run invocation with herdr.bot labels", () => {
+  const args = buildBotHcRunArgs({
+    machine: "mac-mini",
+    terminalName: "bot-chief-home",
+    cwd: "/Users/pseudo/.config/herdr-app/bots/chief",
+    botId: "chief",
+    chatId: "home-chief",
+    hiddenSpaceLocal: "sp_hidden_bots",
+    launchArgv: ["opencode", "--session", "ses_123"],
+  });
+
+  assert.ok(args.includes("--on"));
+  assert.equal(args[args.indexOf("--on") + 1], "mac-mini");
+  assert.ok(args.includes("herdr.bot=chief"));
+  assert.ok(args.includes("herdr.bot_chat=home-chief"));
+  assert.ok(args.includes("herdr.space=sp_hidden_bots"));
+  assert.ok(args.includes("--no-parent"));
+  assert.ok(args.includes("--keep"));
+});
+
