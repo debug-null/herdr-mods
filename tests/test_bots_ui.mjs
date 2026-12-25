@@ -25,6 +25,11 @@ import {
   createBotRuntime,
 } from "../mods/bot-chat/runtime.js";
 import { filterNonBotAgents } from "../mods/agents/helpers.js";
+import {
+  buildPeersMarkdown,
+  findBotTerminal,
+  planBotActivation,
+} from "../mods/bots/runtime.js";
 
 const NOW = 1_798_205_000_000;
 
@@ -355,3 +360,92 @@ test("sendTurn re-syncs remote persona files even when remote terminal is alread
 
 
 
+
+test("findBotTerminal matches live terminals by herdr.bot label and prefers the exact chat", () => {
+  const terminals = [
+    {
+      address: "t10",
+      state: "live",
+      labels: {
+        "herdr.bot": "chief",
+        "herdr.bot_chat": "home-chief",
+        "herdr.space": "sp1",
+        "herdr.tab": "tb1",
+      },
+    },
+    {
+      address: "t11",
+      state: "live",
+      labels: { "herdr.bot": "chief", "herdr.bot_chat": "ch-chief-abc" },
+    },
+    { address: "t12", state: "live", labels: { "herdr.bot": "other" } },
+  ];
+  assert.equal(findBotTerminal(terminals, "chief").address, "t10");
+  assert.equal(findBotTerminal(terminals, "chief", "ch-chief-abc").address, "t11");
+  assert.equal(findBotTerminal(terminals, "chief", "home-chief").address, "t10");
+  // Never fall back to another topic's terminal (that would cross-talk)
+  assert.equal(findBotTerminal(terminals, "chief", "ch-chief-none"), null);
+  assert.equal(findBotTerminal(terminals, "nobody"), null);
+});
+
+test("planBotActivation decides select, create-tab or create-space from live Herdr state", () => {
+  const terminals = [
+    {
+      address: "t10",
+      state: "live",
+      labels: {
+        "herdr.bot": "chief",
+        "herdr.bot_chat": "home-chief",
+        "herdr.space": "sp1",
+        "herdr.tab": "tb1",
+      },
+    },
+  ];
+  const spaces = [{ id: "sp1", tabs: [{ id: "tb1" }, { id: "tb2" }] }];
+  const bot = { id: "chief", name: "幕僚长" };
+
+  const live = planBotActivation({
+    bot,
+    chat: { id: "home-chief", space_id: "sp1", tab_id: "tb1" },
+    terminals,
+    spaces,
+  });
+  assert.equal(live.action, "select");
+  assert.equal(live.address, "t10");
+  assert.equal(live.spaceId, "sp1");
+  assert.equal(live.tabId, "tb1");
+
+  // The bot's space still exists but this topic has no live terminal -> new tab
+  const topic = planBotActivation({
+    bot,
+    chat: { id: "ch-chief-xyz", space_id: "sp1", tab_id: "tb-gone" },
+    terminals: [],
+    spaces,
+  });
+  assert.equal(topic.action, "create-tab");
+  assert.equal(topic.spaceId, "sp1");
+
+  // No space yet -> create the bot's space
+  const fresh = planBotActivation({
+    bot,
+    chat: { id: "home-chief", space_id: null, tab_id: null },
+    terminals: [],
+    spaces: [],
+  });
+  assert.equal(fresh.action, "create-space");
+});
+
+test("buildPeersMarkdown lists peer bots with their live terminal addresses", () => {
+  const md = buildPeersMarkdown(
+    { id: "chief", name: "幕僚长" },
+    [
+      { id: "chief", name: "幕僚长", address: "t10", chatTitle: "home-chief" },
+      { id: "codebridge", name: "天问", address: "t7b", chatTitle: "home-codebridge" },
+      { id: "idle", name: "离线者", address: null, chatTitle: null },
+    ],
+  );
+  assert.match(md, /天问 \(codebridge\) — 终端 t7b/);
+  assert.match(md, /离线者 \(idle\) — 未启动/);
+  assert.doesNotMatch(md, /幕僚长 \(chief\)/);
+  assert.match(md, /hc send <终端地址>/);
+});
