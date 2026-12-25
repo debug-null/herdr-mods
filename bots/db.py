@@ -70,8 +70,12 @@ CREATE TABLE IF NOT EXISTS bot_chats (
   model            TEXT,
   effort           TEXT,
   session_id       TEXT,
+  session_started  INTEGER NOT NULL DEFAULT 0,
   transcript_ref   TEXT,
   terminal_name    TEXT NOT NULL,
+  space_id         TEXT,
+  tab_id           TEXT,
+  terminal_addr    TEXT,
   soul_sha         TEXT,
   memory_sha       TEXT,
   last_preview     TEXT,
@@ -176,6 +180,19 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ),
     ):
         if col not in cols:
+            conn.execute(ddl)
+
+    chat_cols = {row[1] for row in conn.execute("PRAGMA table_info(bot_chats)").fetchall()}
+    for col, ddl in (
+        ("space_id", "ALTER TABLE bot_chats ADD COLUMN space_id TEXT"),
+        ("tab_id", "ALTER TABLE bot_chats ADD COLUMN tab_id TEXT"),
+        ("terminal_addr", "ALTER TABLE bot_chats ADD COLUMN terminal_addr TEXT"),
+        (
+            "session_started",
+            "ALTER TABLE bot_chats ADD COLUMN session_started INTEGER NOT NULL DEFAULT 0",
+        ),
+    ):
+        if col not in chat_cols:
             conn.execute(ddl)
     conn.commit()
 
@@ -295,8 +312,12 @@ def _hydrate_chat(row: sqlite3.Row) -> dict[str, Any]:
         "model": row["model"],
         "effort": row["effort"],
         "session_id": row["session_id"],
+        "session_started": bool(row["session_started"]),
         "transcript_ref": row["transcript_ref"],
         "terminal_name": row["terminal_name"],
+        "space_id": row["space_id"],
+        "tab_id": row["tab_id"],
+        "terminal_addr": row["terminal_addr"],
         "soul_sha": row["soul_sha"],
         "memory_sha": row["memory_sha"],
         "last_preview": row["last_preview"],
@@ -710,6 +731,107 @@ def bind_chat_session(
             """,
             (session_id, transcript_ref, last_preview, ts, chat_id),
         )
+
+
+def bind_chat_terminal(
+    conn: sqlite3.Connection,
+    chat_id: str,
+    *,
+    space_id: str | None = None,
+    tab_id: str | None = None,
+    terminal_addr: str | None = None,
+) -> None:
+    """Record the native Herdr space/tab/terminal a chat runs in."""
+    with conn:
+        conn.execute(
+            """
+            UPDATE bot_chats
+               SET space_id = COALESCE(?, space_id),
+                   tab_id = COALESCE(?, tab_id),
+                   terminal_addr = COALESCE(?, terminal_addr),
+                   session_started = CASE WHEN ? IS NOT NULL THEN 1 ELSE session_started END
+             WHERE id = ?
+            """,
+            (space_id, tab_id, terminal_addr, terminal_addr, chat_id),
+        )
+
+
+def _load_remote_driver() -> Any:
+    try:
+        from . import remote_driver  # type: ignore
+
+        return remote_driver
+    except Exception:  # pragma: no cover - standalone CLI layout
+        pass
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_driver.py")
+    spec = importlib.util.spec_from_file_location("herdr_bots_remote_driver", path)
+    if not spec or not spec.loader:
+        raise ImportError("无法加载 remote_driver.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def launch_plan(
+    conn: sqlite3.Connection,
+    bot_id: str,
+    chat_id: str | None = None,
+    *,
+    bots_root: str | None = None,
+) -> dict[str, Any]:
+    """Everything needed to start a native Herdr terminal for a bot chat.
+
+    The returned ``argv`` is handed straight to ``space.new`` / ``tab.new`` as
+    ``--argv``, so the agent runs in a real terminal whose cwd is the bot home
+    (the agent then loads the managed ``AGENTS.md`` / ``CLAUDE.md`` itself).
+    """
+    root = bots_root or default_bots_root()
+    bot = get_bot(conn, bot_id)
+    if not bot:
+        raise KeyError(f"未找到 Bot: {bot_id}")
+
+    chat = get_chat(conn, chat_id) if chat_id else None
+    if not chat or chat["bot_id"] != bot_id:
+        chat = get_chat(conn, bot["active_chat_id"]) or get_chat(conn, f"home-{bot_id}")
+    if not chat:
+        raise KeyError(f"Bot {bot_id} 没有可用话题")
+
+    agent = (chat["agent"] or bot["agent"] or "opencode").strip().lower()
+    model = chat["model"] or bot["model"]
+    effort = chat["effort"] or bot["effort"]
+    session_id = chat["session_id"]
+    is_new = False
+    if not session_id and agent in PREASSIGN_UUID_AGENTS:
+        session_id = str(uuid.uuid4())
+        is_new = True
+        bind_chat_session(conn, chat["id"], session_id=session_id)
+    elif session_id and not chat["session_started"]:
+        # Preassigned but never launched: start it, do not try to resume it.
+        is_new = True
+
+    argv = _load_remote_driver().build_launch_argv(
+        agent=agent,
+        session_id=session_id,
+        is_new=is_new,
+        model=model,
+        effort=effort,
+    )
+
+    return {
+        "bot_id": bot_id,
+        "chat_id": chat["id"],
+        "title": chat["title"],
+        "is_home": bool(chat["is_home"]),
+        "home": os.path.join(root, bot_id),
+        "agent": agent,
+        "machine": bot["machine"],
+        "model": model,
+        "effort": effort,
+        "session_id": session_id,
+        "argv": list(argv),
+    }
 
 
 def mark_bot_read(conn: sqlite3.Connection, bot_id: str, read_ms: int | None = None) -> None:
