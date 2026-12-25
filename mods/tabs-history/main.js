@@ -547,7 +547,15 @@ export default class Tabs extends View {
           .cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stop)
-          .on_click(() => openOverlay({ mod: "open-in-editor", kind: "popup", width: 300, height: 240 }))
+          .on_click(() =>
+            openOverlay({
+              mod: "open-in-editor",
+              kind: "popup",
+              width: 320,
+              height: 380,
+              frame: "none",
+            }),
+          )
           .child(svg("icons/command-code.svg").size(13.5))
           .child("编辑器")
       )

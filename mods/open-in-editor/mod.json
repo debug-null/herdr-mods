@@ -3,7 +3,8 @@
   "title": "Open in editor",
   "overlay": {
     "kind": "popup",
-    "width": 280,
-    "height": 220
+    "frame": "none",
+    "width": 320,
+    "height": 380
   }
 }
