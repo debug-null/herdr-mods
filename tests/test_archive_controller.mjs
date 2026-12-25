@@ -754,6 +754,58 @@ test("smartClose recovers sticky session_id when idle agent clears hc records", 
   assert.deepEqual(saved.terminals[0].resume_cmd, ["opencode", "--session", "ses_1"]);
 });
 
+test("syncLiveCache auto-archives immediately when agent exits back to zsh (/exit) even while terminal stays open, and closing leftover zsh later does not duplicate", async () => {
+  const h = makeHarness();
+  h.state.hcDetails.t3 = {
+    address: "t3",
+    cwd: "/repo",
+    foreground: { argv: ["/bin/zsh", "-l"], cwd: "/repo", name: "zsh", pid: 103 },
+    status: null,
+    title: "zsh",
+  };
+
+  // 1. t1 is running opencode (ses_1)
+  await h.ctrl.syncLiveCache();
+  assert.equal(h.state.archivesDb.size, 0);
+
+  // 2. User types /exit inside opencode -> t1 stays live, foreground is now zsh!
+  h.state.hcDetails.t1 = {
+    address: "t1",
+    cwd: "/repo",
+    foreground: { argv: ["/bin/zsh", "-l"], cwd: "/repo", name: "zsh", pid: 101 },
+    status: null,
+    title: "OC | Task finished",
+  };
+  h.state.resolvedByAddr.t1 = {
+    address: "t1",
+    agent: "shell",
+    session_id: null,
+    session_confidence: "none",
+    cwd: "/repo",
+    argv: ["/bin/zsh", "-l"],
+    resume_cmd: null,
+    title: "OC | Task finished",
+    needs_confirm: false,
+    confirm_reason: null,
+  };
+  // Simulate terminal status change triggering syncLiveCache
+  h.state.terminals.find((t) => t.address === "t1").status = null;
+
+  await h.ctrl.syncLiveCache();
+
+  // Immediately archived into DB even though t1 zsh is still open!
+  assert.equal(h.state.archivesDb.size, 1);
+  const autoSaved = [...h.state.archivesDb.values()][0];
+  assert.equal(autoSaved.terminals[0].agent, "opencode");
+  assert.equal(autoSaved.terminals[0].session_id, "ses_1");
+
+  // 3. Later, user presses Cmd+W on tb1 (which now only has plain zsh t1 & t2) -> plain close, NO duplicate archive!
+  const closeRes = await h.ctrl.smartClose("tab", "tb1");
+  assert.equal(closeRes.archived, false);
+  assert.equal(h.state.archivesDb.size, 1, "must not double-archive when closing leftover zsh");
+});
+
+
 
 
 

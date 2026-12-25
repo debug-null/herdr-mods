@@ -320,6 +320,29 @@ def create_archive(
             sid = term.get("session_id")
             agent = term.get("agent")
             if sid and agent and agent != "shell":
+                # Supersede any older still-'archived' rows covering the exact same (machine, agent, session_id)
+                old_aids = [
+                    r[0]
+                    for r in conn.execute(
+                        """
+                        SELECT DISTINCT a.id
+                          FROM archives a
+                          JOIN archive_terminals t ON t.archive_id = a.id
+                         WHERE a.state = 'archived'
+                           AND a.id != ?
+                           AND COALESCE(a.machine, '') = COALESCE(?, '')
+                           AND t.agent = ?
+                           AND t.session_id = ?
+                        """,
+                        (aid, machine, agent, sid),
+                    ).fetchall()
+                ]
+                for old_aid in old_aids:
+                    conn.execute(
+                        "UPDATE archives SET state = 'discarded', discarded_at = ? WHERE id = ?",
+                        (ts, old_aid),
+                    )
+
                 conn.execute(
                     """
                     INSERT INTO session_lifecycle (

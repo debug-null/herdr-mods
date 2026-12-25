@@ -207,6 +207,16 @@ class ArchiveDbTests(unittest.TestCase):
         self.assertIsNone(lf["deleted_at"])
         self.assertEqual(lf["archive_id"], rec["id"])
 
+    def test_create_archive_supersedes_older_archived_duplicate_for_same_session(self):
+        db.create_archive(
+            self.conn, self._sample_archive("ar_old"), self._sample_terminals()
+        )
+        db.create_archive(
+            self.conn, self._sample_archive("ar_new"), self._sample_terminals()
+        )
+        active = db.list_archives(self.conn, state="archived")
+        self.assertEqual([a["id"] for a in active], ["ar_new"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -619,11 +619,28 @@ export function createController(deps) {
           (a, b) => (a.tab_order || 0) - (b.tab_order || 0) || (a.id || 0) - (b.id || 0),
         );
 
+        // If restoring a tab archive whose original tab_id is STILL open with unrelated live terminals
+        // (e.g. session was auto-archived on `/exit` while its zsh shell stayed open), allocate a fresh tab_id
+        // so we don't split the user's open shell tab in half.
+        const tabRemap = new Map();
+        if (rec.kind !== "pane") {
+          for (const term of terms) {
+            const origLocal = localId(term.tab_id || paneOrigTabLocal);
+            if (tabRemap.has(origLocal)) continue;
+            const origFull = fullId(m, origLocal);
+            const hasUnrelatedLivePane = deps
+              .panes()
+              .some((p) => p.tab === origFull && !priorAttemptAddrs.has(p.terminal));
+            tabRemap.set(origLocal, hasUnrelatedLivePane ? `tb${randomHex(12)}` : origLocal);
+          }
+        }
+
         const tabsToStyle = new Map();
         for (const term of terms) {
           renew();
-          const tLocal =
+          const rawLocal =
             rec.kind === "pane" ? paneOrigTabLocal : localId(term.tab_id || paneOrigTabLocal);
+          const tLocal = tabRemap.get(rawLocal) || rawLocal;
           const tFull = fullId(m, tLocal);
 
           if (!preserveExistingTab && !tabsToStyle.has(tLocal)) {
@@ -827,12 +844,61 @@ export function createController(deps) {
     }
   }
 
+  async function autoArchiveStickyTerminal(meta, sticky) {
+    if (!meta || !sticky || !sticky.session_id) return false;
+    const tabLabel = meta.tab_named ? meta.tab_name : String((meta.tab_order || 0) + 1);
+    const title = meta.tab_named
+      ? `${meta.space_name} · ${tabLabel}`
+      : `${meta.space_name} · ${sticky.title || tabLabel}`;
+    try {
+      await deps.cli(["commit"], {
+        archive: {
+          id: `ar${randomHex(12)}`,
+          kind: "tab",
+          machine: meta.machine,
+          space_id: meta.space_id,
+          space_name: meta.space_name,
+          space_named: meta.space_named,
+          tab_id: meta.tab_id,
+          tab_name: meta.tab_name,
+          tab_named: meta.tab_named,
+          tab_order: meta.tab_order,
+          title,
+          layout_json: {
+            tabs: [{ tab_id: meta.tab_id, panes: [meta.pane_key] }],
+          },
+        },
+        terminals: [
+          {
+            tab_id: meta.tab_id,
+            tab_name: meta.tab_name,
+            tab_named: meta.tab_named,
+            tab_order: meta.tab_order,
+            pane_key: meta.pane_key,
+            cwd: sticky.cwd || meta.cwd || null,
+            argv: sticky.argv || null,
+            agent: sticky.agent,
+            session_id: sticky.session_id,
+            session_confidence: sticky.session_confidence || "exact",
+            resume_cmd: sticky.resume_cmd || null,
+            transcript_path: sticky.transcript_path || null,
+            title: sticky.title || meta.title || "",
+          },
+        ],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function syncLiveCache() {
     const allPanes = deps.panes().filter((p) => p.terminal);
     const activeAddrs = new Set();
     const toQueryByMachine = new Map();
     const nextLive = {};
     let stickyDirty = false;
+    let versionDirty = false;
 
     for (const p of allPanes) {
       const addr = p.terminal;
@@ -858,13 +924,25 @@ export function createController(deps) {
         });
       }
 
-      const sig = `${tm.status || ""}\0${p.cwd || ""}\0${p.title || ""}\0${p.tab}\0${p.pane}`;
+      const sig = [
+        tm.status || "",
+        tm.turn ?? "",
+        p.status || "",
+        p.app || "",
+        p.program?.key || "",
+        p.cwd || "",
+        p.title || "",
+        p.tab,
+        p.pane,
+      ].join("\0");
       const hit = liveMemo.get(addr);
-      if (hit && hit.sig === sig) {
+      const m = machineOf(addr);
+      const recheckSticky =
+        stickyByAddr.has(addr) && (!m || now() - (hit?.at || 0) >= 6000);
+      if (hit && hit.sig === sig && !recheckSticky) {
         nextLive[addr] = hit.entry;
         continue;
       }
-      const m = machineOf(addr);
       if (!machineReady(m)) continue;
       if (!toQueryByMachine.has(m)) toQueryByMachine.set(m, []);
       toQueryByMachine.get(m).push({ pane: p, sig });
@@ -898,24 +976,57 @@ export function createController(deps) {
         const { pane, sig } = validEntries[i];
         const res = resolved[i];
         if (!res) continue;
-        if (recordSticky(pane.terminal, res)) stickyDirty = true;
+
+        // Detect agent session exit inside a still-open shell terminal (e.g. user typed `/exit` in Devin/Claude/OpenCode)
+        if ((res.agent === "shell" || !res.agent) && stickyByAddr.has(pane.terminal)) {
+          const exitedSticky = stickyByAddr.get(pane.terminal);
+          stickyByAddr.delete(pane.terminal);
+          stickyDirty = true;
+          const meta = watchedPanes.get(pane.terminal);
+          if (!handledCloseAddrs.has(pane.terminal) && exitedSticky?.session_id && meta) {
+            const ok = await autoArchiveStickyTerminal(meta, exitedSticky);
+            if (ok) {
+              versionDirty = true;
+              if (deps.notify) {
+                deps.notify({
+                  title: "会话结束，已自动归档至左侧栏",
+                  body: `${meta.space_name} · ${exitedSticky.title || exitedSticky.agent}`,
+                  level: "info",
+                  timeout: 3200,
+                });
+              }
+            }
+          }
+        } else if (recordSticky(pane.terminal, res)) {
+          stickyDirty = true;
+        }
+
+        const effectiveSessionId =
+          res.session_id ||
+          (isCodingAgent(res.agent) ? stickyByAddr.get(pane.terminal)?.session_id || null : null);
+
         const entry = {
           address: pane.terminal,
           host: hostKey(m),
           agent: res.agent || "shell",
-          session_id: res.session_id || null,
-          confidence: res.session_confidence || "none",
+          session_id: effectiveSessionId,
+          confidence: res.session_id
+            ? res.session_confidence || "none"
+            : effectiveSessionId
+              ? stickyByAddr.get(pane.terminal)?.session_confidence || "exact"
+              : "none",
           cwd: res.cwd || pane.cwd || null,
           tab: pane.tab,
           pane: pane.pane,
           title: res.title || pane.title || "",
         };
-        liveMemo.set(pane.terminal, { sig, entry });
+        liveMemo.set(pane.terminal, { sig, entry, at: now() });
         nextLive[pane.terminal] = entry;
       }
     }
 
     if (stickyDirty) persistSticky();
+    if (versionDirty) deps.setShared(VERSION_KEY, now());
     await reapClosedWatchedPanes(activeAddrs);
 
     const serialized = JSON.stringify(nextLive);
