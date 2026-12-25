@@ -17,6 +17,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 | `mods/prompts` | **高频 Prompt 指令库**：Raycast 风格搜索、分类筛选、键盘 `↑↓ + ↵` 一键发送给当前聚焦 Agent、增删改置顶（持久化 `prompts.json`） | `⌘⇧Y` · 状态栏 `指令库` |
 | `mods/keybinds` | **中文可视化快捷键速查墙**：实时读取 `keys.json` 分区展示 macOS 立体键帽，支持搜索与点击直接执行 | `⌘⇧/` · 状态栏 `快捷键` |
 | `mods/spaces-icons` | **真实项目图标侧栏**：自动发现 `.herdr/icon.*` / SVG / PNG / favicon，`.ico` 自动用 `sips` 转高清 64×64 PNG 缓存 | 左侧 `Spaces` 列表 |
+| `mods/archive` | **无感会话归档抽屉（T3 风格）**：退出 Agent 或关闭标签页/窗格（`⌘W` / `×`）时自动归档有效会话并释放内存（自动忽略纯空 Shell），支持一键原位恢复、对话预览、搜索与 200 条滚动容量淘汰 | 左侧栏 `Agents` 下方 `已归档` · `⌘⇧A` |
 
 ### 右侧面板工具集（`panel-body`）
 
@@ -40,6 +41,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 
 - `herdr-sched`（`sched/sched` + `sched/engine.py`）：定时任务 CLI + 后台调度引擎
 - `herdr-board`（`board/board`）：项目看板 CLI
+- `herdr-archive`（`archive/archive` + `archive/db.py` + `archive/resolve.py`）：跨机确定性会话归档与生命周期 CLI（SQLite WAL）
 - `herdr-reflect`（`reflections/reflect.py` + `reflections/prompt.md`）：跨机每日会话反思引擎（`claude -p --no-session-persistence`），自动将未收尾高优事项去重同步至 Board 看板
 - `skills/herdr-sched`、`skills/herdr-board`：让 Claude Code / Cursor / Codex 在对话中自动识别并调用定时任务与看板
 
