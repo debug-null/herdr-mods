@@ -904,6 +904,7 @@ export function createController(deps) {
       const addr = p.terminal;
       const tm = termOf(addr);
       if (!tm || tm.state !== "live") continue;
+      if (tm.labels?.["herdr.bot"]) continue;
       activeAddrs.add(addr);
 
       const ti = tabInfo(p.tab);

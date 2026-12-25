@@ -805,6 +805,53 @@ test("syncLiveCache auto-archives immediately when agent exits back to zsh (/exi
   assert.equal(h.state.archivesDb.size, 1, "must not double-archive when closing leftover zsh");
 });
 
+test("syncLiveCache completely ignores background herdr.bot terminals both while live and on exit", async () => {
+  const h = makeHarness();
+  h.state.terminals.push({
+    address: "t_bot",
+    state: "live",
+    cwd: "/mock/bots/chief",
+    labels: { "herdr.bot": "chief", "herdr.space": "sp_bots", "herdr.tab": "tb_bots" },
+  });
+  h.state.panes.push({
+    pane: "p_bot",
+    terminal: "t_bot",
+    tab: "tb_bots",
+    cwd: "/mock/bots/chief",
+    title: "OC | Bot Chat",
+  });
+  h.state.hcDetails.t_bot = {
+    address: "t_bot",
+    cwd: "/mock/bots/chief",
+    foreground: { argv: ["opencode"], cwd: "/mock/bots/chief", name: "opencode", pid: 777 },
+    records: { ses_bot_99: { app: "opencode", state: "idle" } },
+    status: { app: "opencode", state: "idle" },
+    title: "OC | Bot Chat",
+  };
+  h.state.resolvedByAddr.t_bot = {
+    address: "t_bot",
+    agent: "opencode",
+    session_id: "ses_bot_99",
+    session_confidence: "exact",
+    cwd: "/mock/bots/chief",
+    argv: ["opencode"],
+    resume_cmd: ["opencode", "--session", "ses_bot_99"],
+    title: "OC | Bot Chat",
+    needs_confirm: false,
+    confirm_reason: null,
+  };
+
+  const live = await h.ctrl.syncLiveCache();
+  assert.equal(live.t_bot, undefined, "herdr.bot terminal must not pollute archive.live");
+
+  // Bot terminal restarts / exits -> must NOT be reaped into user's Archive Shelf!
+  h.state.terminals.find((t) => t.address === "t_bot").state = "finished";
+  h.state.panes = h.state.panes.filter((p) => p.terminal !== "t_bot");
+  await h.ctrl.syncLiveCache();
+  assert.equal(h.state.archivesDb.size, 0, "herdr.bot terminal exit must never enter user's Archive Shelf");
+});
+
+
 
 
 

@@ -41,6 +41,16 @@ const FALLBACK = 60000;
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
 
+function isHiddenBotSpace(s) {
+  if (!s) return false;
+  if (s.name === "__herdr_bots__") return true;
+  const botSpaces = shared("bots.spaces");
+  if (botSpaces && typeof botSpaces === "object") {
+    return Object.values(botSpaces).includes(s.id);
+  }
+  return false;
+}
+
 // High-priority real project icons: custom .herdr/icon first, then SVG/PNG, then .ico (converted via sips)
 const ICON_RELS = [
   ".herdr/icon.svg", ".herdr/icon.png",
@@ -366,7 +376,7 @@ export default class Spaces extends View {
       }
       this.ordering.machines = [...moved];
     }
-    return out.filter(r => this.shown.has(r.w.id));
+    return out.filter(r => this.shown.has(r.w.id) && !isHiddenBotSpace(r.w));
   }
 
   // The rows, under a header per machine once one isn't this computer.
