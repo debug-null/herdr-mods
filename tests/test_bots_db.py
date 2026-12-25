@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -458,6 +459,59 @@ class BotsDbTests(unittest.TestCase):
             self.conn, "chief", "no-such-chat", bots_root=self.bots_root
         )
         self.assertEqual(plan["chat_id"], "home-chief")
+
+    def test_cli_launch_and_bind_roundtrip(self):
+        import subprocess
+
+        self._make_bot(agent="opencode")
+        env = dict(os.environ)
+        env["HERDR_APP_HOME"] = self.app_home
+        env["HERDR_BOTS_ROOT"] = self.bots_root
+        env["HERDR_BOTS_DB"] = self.db_path
+        cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bots", "bot")
+
+        out = subprocess.run(
+            [sys.executable, cli, "launch", "chief", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        plan = json.loads(out.stdout)
+        self.assertEqual(plan["bot_id"], "chief")
+        self.assertEqual(plan["chat_id"], "home-chief")
+        self.assertIsInstance(plan["argv"], list)
+        self.assertEqual(plan["argv"][0], "opencode")
+        self.assertTrue(os.path.isabs(plan["home"]))
+
+        out = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "bind",
+                "chief",
+                "--chat",
+                "home-chief",
+                "--space",
+                "sp123",
+                "--tab",
+                "tb456",
+                "--terminal",
+                "t7",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        bound = json.loads(out.stdout)
+        self.assertEqual(bound["space_id"], "sp123")
+        self.assertEqual(bound["tab_id"], "tb456")
+        self.assertEqual(bound["terminal_addr"], "t7")
+        self.assertEqual(bound["chat_id"], "home-chief")
 
 
 if __name__ == "__main__":

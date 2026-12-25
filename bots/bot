@@ -133,6 +133,49 @@ def cmd_show(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_launch(args: argparse.Namespace) -> int:
+    """Everything needed to start a native Herdr terminal for a bot chat."""
+    conn = db.open_db()
+    try:
+        plan = db.launch_plan(conn, args.bot_id, getattr(args, "chat", None))
+    except KeyError as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+    return _emit(plan, True)
+
+
+def cmd_bind(args: argparse.Namespace) -> int:
+    """Record the native space/tab/terminal a chat runs in."""
+    conn = db.open_db()
+    try:
+        chat = db.get_chat(conn, args.chat)
+        if not chat:
+            sys.stderr.write(f"herdr-bot: 未找到话题 {args.chat}\n")
+            return 1
+        db.bind_chat_terminal(
+            conn,
+            args.chat,
+            space_id=args.space,
+            tab_id=args.tab,
+            terminal_addr=args.terminal,
+        )
+        bound = db.get_chat(conn, args.chat)
+    finally:
+        conn.close()
+    return _emit(
+        {
+            "chat_id": bound["id"],
+            "bot_id": bound["bot_id"],
+            "space_id": bound["space_id"],
+            "tab_id": bound["tab_id"],
+            "terminal_addr": bound["terminal_addr"],
+        },
+        True,
+    )
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     soul_in = sys.stdin.read() if args.soul_stdin else args.soul
     conn = db.open_db()
@@ -568,6 +611,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sh.add_argument("--chat")
     sp_sh.add_argument("--json", action="store_true")
     sp_sh.set_defaults(func=cmd_show)
+
+    sp_lc = sub.add_parser("launch")
+    sp_lc.add_argument("bot_id")
+    sp_lc.add_argument("--chat")
+    sp_lc.add_argument("--json", action="store_true")
+    sp_lc.set_defaults(func=cmd_launch)
+
+    sp_bd2 = sub.add_parser("bind")
+    sp_bd2.add_argument("bot_id")
+    sp_bd2.add_argument("--chat", required=True)
+    sp_bd2.add_argument("--space")
+    sp_bd2.add_argument("--tab")
+    sp_bd2.add_argument("--terminal")
+    sp_bd2.add_argument("--json", action="store_true")
+    sp_bd2.set_defaults(func=cmd_bind)
 
     sp_cr = sub.add_parser("create")
     sp_cr.add_argument("--id")
