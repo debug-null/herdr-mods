@@ -228,25 +228,26 @@ export default class MobileRelay extends View {
     cx.spawn(async (cx) => {
       try {
         const cli = `${appHome()}/mobile/herdr-mobile`;
-        const r = await exec("sh", ["-lc", `${shQuote(cli)} service ${action}`], { timeout: 20000 });
+        const r = await exec(cli, ["service", action], { timeout: 20000 });
         if (r.code !== 0) {
           const msg = String(r.stderr || r.stdout || "").trim() || `退出码 ${r.code}`;
-          this.busy = false;
           this.notice = `服务操作失败：${msg.split("\n").slice(-3).join(" | ")}`;
           notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
-          cx.notify();
           return;
         }
-        cx.timer.after(800, (cx) => {
-          this.busy = false;
-          this.notice = "";
-          this.refresh(cx);
-        });
+        await cx.sleep(800);
+        this.notice = "";
+        this.refresh(cx);
       } catch (e) {
-        const msg = String(e?.message ?? e);
-        this.busy = false;
+        const raw = String(e?.message ?? e);
+        const hint = /no such file|enoent|not found/i.test(raw)
+          ? "（请先在 herdr-mods 目录运行 ./install.sh 安装后台服务）"
+          : "";
+        const msg = `${raw}${hint}`;
         this.notice = `服务操作失败：${msg}`;
         notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
+      } finally {
+        this.busy = false;
         cx.notify();
       }
     });

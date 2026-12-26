@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +19,7 @@ import {
   updatePeer,
 } from "./config.mjs";
 import { createMobileServer } from "./server.mjs";
-import { listSavedPeers, probePeerEndpoints, runJoin, runTunnel } from "./tunnel.mjs";
+import { bypassProxyForHost, listSavedPeers, probePeerEndpoints, runJoin, runTunnel } from "./tunnel.mjs";
 
 if (typeof globalThis.WebSocket !== "function") {
   console.error(
@@ -26,6 +27,9 @@ if (typeof globalThis.WebSocket !== "function") {
   );
   process.exit(1);
 }
+
+bypassProxyForHost("127.0.0.1");
+bypassProxyForHost("localhost");
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -189,15 +193,35 @@ function isServiceLoaded(target) {
   return runLaunchctl(["print", target], true).ok;
 }
 
+function checkLoopbackHealth(port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const req = http.get(
+      { hostname: "127.0.0.1", port, path: "/healthz", agent: false },
+      (res) => {
+        res.resume();
+        finish(res.statusCode >= 200 && res.statusCode < 300);
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(false);
+    }, timeoutMs);
+    timer.unref?.();
+    req.on("error", () => finish(false));
+  });
+}
+
 async function waitForHealth(port, timeoutMs = 4000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(apiUrl("/healthz", port), { signal: AbortSignal.timeout(1000) });
-      if (res.ok) return true;
-    } catch {
-      // Keep polling until deadline.
-    }
+    if (await checkLoopbackHealth(port, 1000)) return true;
     await sleep(250);
   }
   return false;
