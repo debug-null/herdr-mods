@@ -15,7 +15,7 @@ for arg in "$@"; do
 done
 
 echo "==> 目标目录: $APP"
-mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$APP/archive" "$APP/bots" "$APP/data" "$APP/reflections/digests" "$HOME/.local/bin"
+mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$APP/archive" "$APP/bots" "$APP/mobile" "$APP/data" "$APP/reflections/digests" "$HOME/.local/bin"
 
 # 1. Backup existing scm.json & keys.json if present
 [ -f "$APP/layouts/scm.json" ] && cp "$APP/layouts/scm.json" "$APP/layouts/scm.json.bak-$TS"
@@ -57,12 +57,18 @@ chmod +x "$APP/archive/archive" "$APP/archive/resolve.py"
 cp "$SRC/bots/bot" "$SRC/bots/db.py" "$SRC/bots/templates.py" "$SRC/bots/collab.py" "$SRC/bots/extras.py" "$SRC/bots/RULES.md" "$SRC/bots/AGENTS.md" "$APP/bots/"
 chmod +x "$APP/bots/bot"
 
+echo "==> 同步 mobile (Herdr Mobile / Alma Relay 桥接与 PWA)..."
+rsync -a --exclude='config.json' --exclude='logs' --exclude='.DS_Store' \
+  "$SRC/mobile/" "$APP/mobile/"
+chmod +x "$APP/mobile/herdr-mobile" "$APP/mobile/relay-deploy/verify-relay.mjs"
+
 # 5. Symlink CLIs into ~/.local/bin
 ln -sfn "$APP/sched/sched" "$HOME/.local/bin/herdr-sched"
 ln -sfn "$APP/board/board" "$HOME/.local/bin/herdr-board"
 ln -sfn "$APP/reflections/reflect.py" "$HOME/.local/bin/herdr-reflect"
 ln -sfn "$APP/archive/archive" "$HOME/.local/bin/herdr-archive"
 ln -sfn "$APP/bots/bot" "$HOME/.local/bin/herdr-bot"
+ln -sfn "$APP/mobile/herdr-mobile" "$HOME/.local/bin/herdr-mobile"
 
 # 6. Install & symlink Agent Skills across Claude / Cursor / Codex
 echo "==> 同步 Agent Skills (herdr-sched / herdr-board)..."

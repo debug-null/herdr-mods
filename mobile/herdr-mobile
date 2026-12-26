@@ -1,0 +1,296 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_PORT,
+  defaultAppHome,
+  deriveRoutingToken,
+  loadConfig,
+  normalizeRelayUrl,
+  resolveConfigPath,
+  rotateConnectCode,
+  saveConfig,
+} from "./config.mjs";
+import { createMobileServer } from "./server.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const SERVICE_LABEL = "com.herdr-mobile.service";
+
+function plistPath() {
+  return path.join(os.homedir(), "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
+}
+
+function logDir() {
+  return path.join(defaultAppHome(), "mobile", "logs");
+}
+
+function apiUrl(subpath, port = DEFAULT_PORT) {
+  return `http://127.0.0.1:${port}${subpath}`;
+}
+
+async function fetchJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let data = {};
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function parseFlags(args) {
+  const out = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--relay-url") out.relayUrl = args[++i];
+    else if (a === "--relay-key") out.relayKey = args[++i];
+    else if (a === "--lan") out.lan = args[++i];
+    else if (a === "--port") out.port = Number(args[++i]);
+    else if (a === "--rotate") out.rotate = true;
+    else if (a === "--label") out.label = args[++i];
+  }
+  return out;
+}
+
+function buildPlistXml() {
+  const appHome = defaultAppHome();
+  const entry = path.join(appHome, "mobile", "herdr-mobile");
+  const script = fs.existsSync(entry) ? entry : __filename;
+  const nodeBin = process.execPath;
+  const logs = logDir();
+  fs.mkdirSync(logs, { recursive: true });
+  const envPath = `${path.join(os.homedir(), ".local", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
+  const proxyEntries = [];
+  for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]) {
+    const val = process.env[k] || process.env[k.toLowerCase()];
+    if (val) {
+      proxyEntries.push(`    <key>${k}</key>\n    <string>${val}</string>`);
+    }
+  }
+  const envExtra = proxyEntries.length
+    ? `\n    <key>NODE_USE_ENV_PROXY</key>\n    <string>1</string>\n${proxyEntries.join("\n")}`
+    : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${SERVICE_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${nodeBin}</string>
+    <string>${script}</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${envPath}</string>
+    <key>HERDR_APP_HOME</key>
+    <string>${appHome}</string>${envExtra}
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${path.join(logs, "stdout.log")}</string>
+  <key>StandardErrorPath</key>
+  <string>${path.join(logs, "stderr.log")}</string>
+</dict>
+</plist>
+`;
+}
+
+function uid() {
+  return process.getuid();
+}
+
+function runLaunchctl(args, ignoreErr = false) {
+  try {
+    return execFileSync("launchctl", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  } catch (err) {
+    if (ignoreErr) return String(err.stdout || err.stderr || "");
+    throw err;
+  }
+}
+
+async function cmdServe() {
+  const server = createMobileServer();
+  const info = await server.start();
+  console.log(
+    `[herdr-mobile] listening on ${info.localUrl} (bind=${info.host}, relay=${info.relay.status}${info.relay.relayUrl ? ` -> ${info.relay.relayUrl}` : ""})`,
+  );
+  const shutdown = async () => {
+    await server.stop();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function cmdStatus() {
+  const cfg = loadConfig(resolveConfigPath());
+  try {
+    const status = await fetchJson(apiUrl("/api/admin/status", cfg.port));
+    console.log(JSON.stringify(status, null, 2));
+  } catch {
+    console.log(
+      JSON.stringify(
+        {
+          ok: false,
+          running: false,
+          port: cfg.port,
+          relayUrl: cfg.relayUrl,
+          lanEnabled: cfg.lanEnabled,
+          routingToken: deriveRoutingToken(cfg.connectCode),
+          devicesCount: cfg.devices.length,
+        },
+        null,
+        2,
+      ),
+    );
+    process.exitCode = 1;
+  }
+}
+
+async function cmdPair(args) {
+  const flags = parseFlags(args);
+  const cfg = loadConfig(resolveConfigPath());
+  const data = await fetchJson(apiUrl("/api/admin/pair", cfg.port), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ label: flags.label || "mobile" }),
+  });
+  const inv = data.activeInvite;
+  console.log("配对码:", inv.code);
+  if (inv.relayPairUrl) console.log("中继配对链接:", inv.relayPairUrl);
+  if (inv.lanPairUrl) console.log("局域网配对链接:", inv.lanPairUrl);
+  console.log("过期时间:", new Date(inv.expiresAt).toLocaleString());
+}
+
+async function cmdConfig(args) {
+  const flags = parseFlags(args);
+  const cfgPath = resolveConfigPath();
+  const cfg = loadConfig(cfgPath);
+
+  if (flags.rotate) {
+    try {
+      const res = await fetchJson(apiUrl("/api/admin/rotate", cfg.port), { method: "POST" });
+      console.log("已重置连接码（服务已热更新）");
+      console.log(JSON.stringify({ publicUrl: res.publicUrl, devices: res.devices.length }, null, 2));
+    } catch {
+      rotateConnectCode(cfg, cfgPath);
+      console.log("已重置连接码（离线写入配置）");
+    }
+    return;
+  }
+
+  const patch = {};
+  if (flags.relayUrl !== undefined) patch.relayUrl = normalizeRelayUrl(flags.relayUrl);
+  if (flags.relayKey !== undefined) patch.relayKey = String(flags.relayKey).trim();
+  if (flags.lan === "on" || flags.lan === "true") patch.lanEnabled = true;
+  if (flags.lan === "off" || flags.lan === "false") patch.lanEnabled = false;
+
+  if (Number.isInteger(flags.port) && flags.port > 0 && flags.port < 65536) {
+    cfg.port = flags.port;
+    saveConfig(cfg, cfgPath);
+  }
+
+  if (Object.keys(patch).length > 0) {
+    try {
+      const res = await fetchJson(apiUrl("/api/admin/config", cfg.port), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    } catch {
+      Object.assign(cfg, patch);
+      saveConfig(cfg, cfgPath);
+    }
+  }
+  console.log(
+    JSON.stringify(
+      {
+        port: cfg.port,
+        lanEnabled: cfg.lanEnabled,
+        relayUrl: cfg.relayUrl,
+        hasRelayKey: Boolean(cfg.relayKey),
+        devicesCount: cfg.devices.length,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+async function cmdService(args) {
+  const action = args[0] || "status";
+  const plist = plistPath();
+  const domain = `gui/${uid()}`;
+  const target = `${domain}/${SERVICE_LABEL}`;
+
+  if (action === "install") {
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, buildPlistXml(), "utf8");
+    runLaunchctl(["bootout", target], true);
+    runLaunchctl(["bootstrap", domain, plist]);
+    runLaunchctl(["kickstart", "-k", target], true);
+    console.log(`已安装并启动 ${SERVICE_LABEL}`);
+    return;
+  }
+  if (action === "start") {
+    if (!fs.existsSync(plist)) {
+      fs.mkdirSync(path.dirname(plist), { recursive: true });
+      fs.writeFileSync(plist, buildPlistXml(), "utf8");
+      runLaunchctl(["bootstrap", domain, plist]);
+    }
+    runLaunchctl(["kickstart", "-k", target]);
+    console.log(`已启动 ${SERVICE_LABEL}`);
+    return;
+  }
+  if (action === "restart") {
+    runLaunchctl(["kickstart", "-k", target]);
+    console.log(`已重启 ${SERVICE_LABEL}`);
+    return;
+  }
+  if (action === "stop") {
+    runLaunchctl(["bootout", target], true);
+    console.log(`已停止 ${SERVICE_LABEL}`);
+    return;
+  }
+  const out = runLaunchctl(["print", target], true);
+  console.log(out.split("\n").slice(0, 12).join("\n") || "未运行");
+}
+
+function usage() {
+  console.log(`herdr-mobile — Herdr & Bots mobile bridge daemon (Alma Relay Protocol 3)
+
+Usage:
+  herdr-mobile serve
+  herdr-mobile status
+  herdr-mobile pair [--label NAME]
+  herdr-mobile config [--relay-url URL] [--relay-key KEY] [--lan on|off] [--port N] [--rotate]
+  herdr-mobile service install|start|stop|restart|status`);
+}
+
+const [, , cmd, ...rest] = process.argv;
+try {
+  if (cmd === "serve") await cmdServe();
+  else if (cmd === "status") await cmdStatus();
+  else if (cmd === "pair") await cmdPair(rest);
+  else if (cmd === "config") await cmdConfig(rest);
+  else if (cmd === "service") await cmdService(rest);
+  else usage();
+} catch (err) {
+  console.error(`herdr-mobile: ${err?.message || err}`);
+  process.exit(1);
+}

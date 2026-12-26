@@ -1,0 +1,17 @@
+{
+  "name": "Herdr Mobile",
+  "short_name": "Herdr",
+  "description": "随时随地管理你的 Herdr Bots、审批与终端会话",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0D0E12",
+  "theme_color": "#0D0E12",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
