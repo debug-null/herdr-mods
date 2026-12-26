@@ -126,12 +126,32 @@ export class BotSettings {
         const req = shared("bots.inspector.tab");
         if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
           this._seenTabAt = req.at;
+          if (req.botId) {
+            this._pendingTab = req.tab;
+            setShared("bots.inspector.bot", { botId: req.botId, at: req.at });
+          }
           this.tab = req.tab;
           this.editing = false;
           cx.notify();
         }
       }
       const botId = this.shownBot();
+      if (!this.isDrawer && !botId && !this._primedEmpty) {
+        this._primedEmpty = true;
+        cx.spawn(async (cx) => {
+          try {
+            const bundle = await botCli(["bundle", "--json"]);
+            if (!this.bots.length && Array.isArray(bundle.bots) && bundle.bots.length) {
+              this.bots = bundle.bots;
+              const nextId = this.shownBot();
+              if (nextId) {
+                this._key = `${nextId}|${shared(BOTS_VERSION_KEY) || 0}`;
+                this.load(nextId, cx);
+              }
+            }
+          } catch {}
+        });
+      }
       const key = `${botId}|${shared(BOTS_VERSION_KEY) || 0}`;
       if (key === this._key) return;
       this._key = key;
@@ -198,12 +218,14 @@ export class BotSettings {
     });
   }
 
-  /** The panel follows the space on screen unless opened as a drawer for one bot. */
+  /** The panel follows the space on screen, or the most recently clicked bot / first bot. */
   shownBot() {
     if (this.fixedBotId) return this.fixedBotId;
     const active = spaces().find((x) => x.active)?.id;
     const map = shared(BOTS_SPACES_KEY) || {};
-    return Object.keys(map).find((id) => map[id] === active) || null;
+    const bySpace = Object.keys(map).find((id) => map[id] === active);
+    if (bySpace) return bySpace;
+    return shared("bots.inspector.bot")?.botId || this.bots[0]?.id || null;
   }
 
   /** The newest line each working side task printed. */
@@ -266,7 +288,12 @@ export class BotSettings {
       this.avatarsExpanded = false;
       this.soulDirty = false;
       this.confirmDelete = false;
-      if (hadBot && !this.fixedBotId) this.tab = "now";
+      if (this._pendingTab) {
+        this.tab = this._pendingTab;
+        this._pendingTab = null;
+      } else if (hadBot && !this.fixedBotId) {
+        this.tab = "now";
+      }
       this.live = {};
       this.needsRestart = false;
       cx.notify();
@@ -1379,7 +1406,7 @@ export class BotSettings {
               closeDrawer();
             }
           })
-      : v_flex().id("bot-settings").size_full().min_h(0).bg(t.chrome).overflow_hidden();
+      : v_flex().id("bot-settings").size_full().min_h(0).bg(t.background).overflow_hidden();
     const bot = this.bot;
     if (!bot) {
       return frame
@@ -1453,6 +1480,7 @@ export class BotSettings {
         h_flex()
           .w_full()
           .flex_none()
+          .when(!this.isDrawer, (el) => el.bg(t.chrome))
           .px(16)
           .pt(14)
           .pb(12)
@@ -1502,6 +1530,9 @@ export class BotSettings {
               )
               .when(this.isDrawer, (el) =>
                 el.child(this.smallIconButton("hdr-close", "x", "关闭 (Esc)", t, closeDrawer)),
+              )
+              .when(!this.isDrawer, (el) =>
+                el.child(this.smallIconButton("hdr-hide-panel", "x", "收起侧栏", t, () => run("layout.hide", { id: "panel" }))),
               ),
           ),
       )
@@ -1509,6 +1540,7 @@ export class BotSettings {
         h_flex()
           .w_full()
           .flex_none()
+          .when(!this.isDrawer, (el) => el.bg(t.chrome))
           .px(16)
           .gap(16)
           .border_b(1)

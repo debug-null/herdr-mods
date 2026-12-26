@@ -339,17 +339,31 @@ export default class BotsShelfView extends View {
     if (JSON.stringify(shared(BOTS_SPACES_KEY) ?? {}) !== JSON.stringify(map)) setShared(BOTS_SPACES_KEY, map);
   }
 
-  /** Show the top command ribbon only while viewing a Bot's own space. */
+  /** Show the top command ribbon only while viewing a Bot's own space, and auto-swap right panel on transitions. */
   syncRibbonVisibility() {
     if (this.mode !== "shelf" || checking()) return;
-    const ribbonNode = findNode(layout(), RIBBON_NODE_ID);
-    if (!ribbonNode) return;
+    const root = layout();
+    const ribbonNode = findNode(root, RIBBON_NODE_ID);
     const activeSpaceId = spaces().find((s) => s.active)?.id;
     const botSpaces = shared(BOTS_SPACES_KEY) || {};
     const inBotSpace = Boolean(activeSpaceId && Object.values(botSpaces).includes(activeSpaceId));
-    if (Boolean(ribbonNode.hidden) === inBotSpace) {
+    if (ribbonNode && Boolean(ribbonNode.hidden) === inBotSpace) {
       run(inBotSpace ? "layout.show" : "layout.hide", { id: RIBBON_NODE_ID });
     }
+    const panelBody = findNode(root, "panel-body");
+    const activeTool = panelBody?.active || "files";
+    if (this._wasInBotSpace === false && inBotSpace) {
+      if (activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
+      const activeBotId = Object.keys(botSpaces).find((id) => botSpaces[id] === activeSpaceId);
+      if (activeBotId) setShared("bots.inspector.bot", { botId: activeBotId, at: Date.now() });
+      run("layout.select", { stack: "panel-body", child: "bot-inspector" });
+      run("layout.show", { id: "panel" });
+    } else if (this._wasInBotSpace === true && !inBotSpace) {
+      if (activeTool === "bot-inspector") {
+        run("layout.select", { stack: "panel-body", child: this._prevProjectTool || "files" });
+      }
+    }
+    this._wasInBotSpace = inBotSpace;
   }
 
   syncShelfHeight(cx = null) {
@@ -400,14 +414,11 @@ export default class BotsShelfView extends View {
       closeOverlay(this._drawerOverlayId);
       this._drawerOverlayId = null;
     }
-    this._drawerOverlayId = openOverlay({
-      mod: "bots",
-      kind: "dialog",
-      frame: "none",
-      width: 536,
-      height: 688,
-      props: { mode: "drawer", botId, tab },
-    });
+    const now = Date.now();
+    setShared("bots.inspector.bot", { botId, at: now });
+    setShared("bots.inspector.tab", { tab, botId, at: now });
+    run("layout.select", { stack: "panel-body", child: "bot-inspector" });
+    run("layout.show", { id: "panel" });
   }
 
   handleCommand(raw, cx) {
@@ -445,14 +456,24 @@ export default class BotsShelfView extends View {
     }
   }
 
-  /** Its terminal in the middle, the slim command ribbon on top. */
+  /** Its terminal in the middle, the slim command ribbon on top, and details in the right sidebar. */
   openBot(bot, cx) {
+    const focusInspector = () => {
+      const panelBody = findNode(layout(), "panel-body");
+      const activeTool = panelBody?.active || "files";
+      if (activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
+      setShared("bots.inspector.bot", { botId: bot.id, at: Date.now() });
+      run("layout.select", { stack: "panel-body", child: "bot-inspector" });
+      run("layout.show", { id: "panel" });
+    };
     const show = (space, tab) => {
       if (space) run("space.select", { id: space });
       if (tab) run("tab.select", { id: tab });
       this.publishSpaces();
       run("layout.show", { id: RIBBON_NODE_ID });
+      focusInspector();
     };
+    focusInspector();
     const term = homeTerminal(terminals(), bot.id);
     if (term && !agentLeft(term)) return show(term.labels["herdr.space"], term.labels["herdr.tab"]);
     if (this.opening) return;

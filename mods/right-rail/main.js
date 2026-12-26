@@ -14,6 +14,7 @@ const MEMORY_SUMMARY_KEY = "memory.summary";
 const TOOLS = [
   ["files", "文件与更改"],
   ["memory", "共享记忆"],
+  ["bot-inspector", "Bot 详情"],
   ["history", "历史会话"],
   ["images", "截图标注"],
   ["web", "网页预览"],

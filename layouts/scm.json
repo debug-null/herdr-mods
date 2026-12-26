@@ -266,6 +266,16 @@
                           }
                         },
                         {
+                          "id": "bot-inspector",
+                          "type": "block",
+                          "content": {
+                            "mod": "bots",
+                            "props": {
+                              "mode": "settings"
+                            }
+                          }
+                        },
+                        {
                           "id": "routing",
                           "type": "block",
                           "content": {
