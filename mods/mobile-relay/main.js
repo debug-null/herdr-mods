@@ -70,6 +70,7 @@ export default class MobileRelay extends View {
     this.error = "";
     this.notice = "";
     this.pairMode = "relay"; // relay | lan
+    this.pairModePinned = false;
     this.lanDraft = false;
     this.dirtyConfig = false;
     this.focusedInput = null;
@@ -141,6 +142,7 @@ export default class MobileRelay extends View {
     }
     const hasRelay = Boolean(data.activeInvite?.relayPairUrl);
     const hasLan = Boolean(data.activeInvite?.lanPairUrl);
+    if (!this.pairModePinned && hasRelay) this.pairMode = "relay";
     if (this.pairMode === "relay" && !hasRelay && hasLan) this.pairMode = "lan";
     if (this.pairMode === "lan" && !hasLan && hasRelay) this.pairMode = "relay";
   }
@@ -334,10 +336,12 @@ export default class MobileRelay extends View {
             .children([
               tabChip("mode-relay", "公网中继", this.pairMode === "relay", !invite?.relayPairUrl, () => {
                 this.pairMode = "relay";
+                this.pairModePinned = true;
                 cx.notify();
               }),
               tabChip("mode-lan", "局域网直连", this.pairMode === "lan", !invite?.lanPairUrl, () => {
                 this.pairMode = "lan";
+                this.pairModePinned = true;
                 cx.notify();
               }),
             ]),
@@ -348,10 +352,7 @@ export default class MobileRelay extends View {
             .items_center()
             .gap(8)
             .py(6)
-            .children([
-              qrEl,
-              div().text_size(10.5).text_color(t.dim).child(`一次性配对码有效剩余 ${remText}`),
-            ])
+            .children([qrEl])
         : v_flex()
             .w_full()
             .p(16)
@@ -391,21 +392,67 @@ export default class MobileRelay extends View {
                   : null,
               ]),
             ),
-      running && activeUrl
+      running && invite?.code
+        ? v_flex()
+            .w_full()
+            .gap(5)
+            .children([
+              h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .children([
+                  div().text_size(10.5).text_color(t.muted).child("一次性配对码"),
+                  div().text_size(10.5).text_color(t.dim).child(`有效剩余 ${remText}`),
+                ]),
+              h_flex()
+                .id("copy-code-box")
+                .w_full()
+                .px(10)
+                .py(7)
+                .gap(8)
+                .rounded(7)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .items_center()
+                .cursor_pointer()
+                .hover((d) => d.bg(t.hover).border_color(t.accent))
+                .on_click(() => this.copyText(invite.code, "已复制配对码"))
+                .children([
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(t.foreground)
+                    .child(invite.code),
+                ]),
+            ])
+        : null,
+      running && (invite?.code || activeUrl)
         ? h_flex()
             .w_full()
             .gap(8)
             .flex_wrap()
-            .children([
-              btn("copy-pair", "复制配对链接", true, () => this.copyText(activeUrl, "已复制配对链接"), false),
-              btn(
-                "refresh-pair",
-                "刷新二维码",
-                false,
-                () => this.postAdmin(cx, "/api/admin/pair", { label: "mobile" }, "已刷新配对二维码"),
-                this.busy,
-              ),
-            ])
+            .children(
+              kids([
+                invite?.code
+                  ? btn("copy-code", "复制配对码", true, () => this.copyText(invite.code, "已复制配对码"), false)
+                  : null,
+                activeUrl
+                  ? btn("copy-pair", "复制链接", false, () => this.copyText(activeUrl, "已复制配对链接"), false)
+                  : null,
+                btn(
+                  "refresh-pair",
+                  "刷新",
+                  false,
+                  () => this.postAdmin(cx, "/api/admin/pair", { label: "mobile" }, "已刷新配对码"),
+                  this.busy,
+                ),
+              ]),
+            )
         : null,
     ]);
 
