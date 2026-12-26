@@ -259,6 +259,13 @@
                           }
                         },
                         {
+                          "id": "memory",
+                          "type": "block",
+                          "content": {
+                            "mod": "memory"
+                          }
+                        },
+                        {
                           "id": "routing",
                           "type": "block",
                           "content": {

@@ -15,7 +15,7 @@ for arg in "$@"; do
 done
 
 echo "==> 目标目录: $APP"
-mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$APP/archive" "$APP/bots" "$APP/mobile" "$APP/data" "$APP/reflections/digests" "$HOME/.local/bin"
+mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$APP/archive" "$APP/bots" "$APP/memory" "$APP/mobile" "$APP/data" "$APP/reflections/digests" "$HOME/.local/bin"
 
 # 1. Backup existing scm.json & keys.json if present
 [ -f "$APP/layouts/scm.json" ] && cp "$APP/layouts/scm.json" "$APP/layouts/scm.json.bak-$TS"
@@ -57,6 +57,10 @@ chmod +x "$APP/archive/archive" "$APP/archive/resolve.py"
 cp "$SRC/bots/bot" "$SRC/bots/db.py" "$SRC/bots/templates.py" "$SRC/bots/collab.py" "$SRC/bots/extras.py" "$SRC/bots/RULES.md" "$SRC/bots/AGENTS.md" "$APP/bots/"
 chmod +x "$APP/bots/bot"
 
+echo "==> 同步 memory (Herdr 共享记忆库 / MCP Server)..."
+cp "$SRC/memory/store.py" "$SRC/memory/mcp_server.py" "$SRC/memory/herdr-mem" "$SRC/memory/AGENTS.md" "$APP/memory/"
+chmod +x "$APP/memory/herdr-mem"
+
 echo "==> 同步 mobile (Herdr Mobile / Alma Relay 桥接与 PWA)..."
 rsync -a --exclude='config.json' --exclude='logs' --exclude='.DS_Store' \
   "$SRC/mobile/" "$APP/mobile/"
@@ -68,12 +72,13 @@ ln -sfn "$APP/board/board" "$HOME/.local/bin/herdr-board"
 ln -sfn "$APP/reflections/reflect.py" "$HOME/.local/bin/herdr-reflect"
 ln -sfn "$APP/archive/archive" "$HOME/.local/bin/herdr-archive"
 ln -sfn "$APP/bots/bot" "$HOME/.local/bin/herdr-bot"
+ln -sfn "$APP/memory/herdr-mem" "$HOME/.local/bin/herdr-mem"
 ln -sfn "$APP/mobile/herdr-mobile" "$HOME/.local/bin/herdr-mobile"
 
 # 6. Install & symlink Agent Skills across Claude / Cursor / Codex
-echo "==> 同步 Agent Skills (herdr-sched / herdr-board)..."
+echo "==> 同步 Agent Skills (herdr-sched / herdr-board / herdr-mem)..."
 mkdir -p "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.cursor/skills" "$HOME/.codex/skills"
-for sk in herdr-sched herdr-board; do
+for sk in herdr-sched herdr-board herdr-mem; do
   if [ -d "$SRC/skills/$sk" ]; then
     mkdir -p "$HOME/.agents/skills/$sk"
     cp "$SRC/skills/$sk/SKILL.md" "$HOME/.agents/skills/$sk/SKILL.md"

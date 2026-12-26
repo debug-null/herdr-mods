@@ -657,6 +657,38 @@ def _skills_text(bot: dict[str, Any]) -> str:
 _PRIORITY_MEM_RE = re.compile(r"\b(Rule|Prefers|Decided)\s*[:：]", re.I)
 
 
+def _shared_project_context(folder: str, bot_id: str = "") -> str:
+    """Attach confirmed shared project card, pins, top memories, and workspace/global USER.md when present."""
+    mem_store = db._load_memory_store()
+    if mem_store is None:
+        return ""
+    try:
+        mem_root = db._memory_root_for(db.default_bots_root())
+        db_path = mem_store.default_db_path(mem_root)
+        parts: list[str] = []
+        user = mem_store.read_user_profile(mem_root, cwd=folder)
+        if mem_store._is_meaningful_md(user.get("content", ""), ("# USER", "# OWNER")):
+            parts.append(f"USER PROFILE ({user['source']}):\n{mem_store._tail_text(user['content'], 800)}")
+        if os.path.isfile(db_path):
+            conn = mem_store.connect(db_path)
+            try:
+                card = mem_store.card_get(conn, folder)
+                card_block = mem_store.format_project_card_block(card)
+                if card_block:
+                    parts.append(card_block)
+                pins_block = mem_store.format_pinned_refs_block((card or {}).get("pins") or [])
+                if pins_block:
+                    parts.append(pins_block)
+                top_block = mem_store.format_top_memories_block(conn, project=folder, bot_id=bot_id)
+                if top_block:
+                    parts.append(top_block)
+            finally:
+                conn.close()
+        return ("\n\n" + "\n\n".join(parts)) if parts else ""
+    except Exception:
+        return ""
+
+
 def _memory_rules_text(bot: dict[str, Any]) -> str:
     """Carry the bot's distilled rules and preferences into side tasks."""
     raw = db._read_text(os.path.join(_home(bot), "MEMORY.md"), "")
@@ -765,7 +797,7 @@ def spawn(
             task,
             write=write,
             skills=_skills_text(bot),
-            memory=_memory_rules_text(bot) if include_memory else "",
+            memory=(_memory_rules_text(bot) + _shared_project_context(folder, bot_id=bot["id"])) if include_memory else "",
         ),
         mcp=extras.mcp_flags(chosen, _home(bot)),
     )

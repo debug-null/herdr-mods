@@ -9,9 +9,11 @@ import { layout, panes, run, shared, spaces, theme } from "herdr";
 
 const SUMMARY_SHARED_KEY = "files-scm.summary";
 const NOTIF_SUMMARY_KEY = "notifications.summary";
+const MEMORY_SUMMARY_KEY = "memory.summary";
 
 const TOOLS = [
   ["files", "文件与更改"],
+  ["memory", "共享记忆"],
   ["history", "历史会话"],
   ["images", "截图标注"],
   ["web", "网页预览"],
@@ -77,10 +79,23 @@ export default class RightRail extends View {
       }
     };
 
+    const memSummary = shared(MEMORY_SUMMARY_KEY) || {};
+    const pendingProposals = Number(memSummary.pendingProposals || 0);
+
     const toolBtn = (id, label) => {
       const active = activeTool === id;
-      const badge = id === "files" && changeCount > 0 && !active ? (changeCount > 99 ? "99" : String(changeCount)) : "";
-      const tip = id === "files" && changeCount > 0 ? `${label}（${changeCount} 处更改）` : label;
+      const badge =
+        id === "files" && changeCount > 0 && !active
+          ? changeCount > 99 ? "99" : String(changeCount)
+          : id === "memory" && pendingProposals > 0 && !active
+            ? pendingProposals > 99 ? "99" : String(pendingProposals)
+            : "";
+      const tip =
+        id === "files" && changeCount > 0
+          ? `${label}（${changeCount} 处更改）`
+          : id === "memory" && pendingProposals > 0
+            ? `${label}（${pendingProposals} 项卡片提议待确认）`
+            : label;
       return h_flex()
         .id(`rail-${id}`)
         .relative()
@@ -122,7 +137,7 @@ export default class RightRail extends View {
                   .border_color(t.border)
                   .text_size(8.5)
                   .font_medium()
-                  .text_color(t.accent)
+                  .text_color(id === "memory" ? t.working : t.accent)
                   .child(badge),
               ),
             ),

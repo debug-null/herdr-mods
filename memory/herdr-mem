@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""herdr-mem — Herdr shared memory CLI & MCP server (Alma 1:1 Phase 1)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import mcp_server  # type: ignore  # noqa: E402
+import store  # type: ignore  # noqa: E402
+
+
+def _emit(data, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    elif isinstance(data, str):
+        print(data)
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _require_owner_shell(action: str) -> None:
+    if os.environ.get("HC_TERMINAL_ID") or os.environ.get("HERDR_AGENT_SHELL"):
+        raise PermissionError(
+            f"拒绝在 Agent 终端中执行 `{action}`；请改用 `herdr-mem card propose`，由主人在普通终端确认后再执行。"
+        )
+
+
+def _bot_home(bot_id: str | None) -> str | None:
+    if not bot_id:
+        return None
+    cand = os.path.join(store.default_app_home(), "bots", str(bot_id).strip())
+    return cand if os.path.isdir(cand) else None
+
+
+def _resolve_project(args: argparse.Namespace) -> str:
+    if getattr(args, "project", None):
+        return args.project
+    if getattr(args, "cwd", None):
+        return args.cwd
+    return os.getcwd()
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(prog="herdr-mem", description="Herdr 共享记忆库 CLI & MCP Server")
+    parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # init / stats / context / mcp
+    p = sub.add_parser("init", help="初始化共享记忆目录与数据库")
+    p.add_argument("--json", action="store_true", dest="sub_json")
+
+    p = sub.add_parser("stats", help="查看记忆库统计")
+    p.add_argument("--json", action="store_true", dest="sub_json")
+
+    p = sub.add_parser("bundle", help="一次打包记忆面板所需数据")
+    p.add_argument("--cwd", default="")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true", dest="sub_json")
+
+    p = sub.add_parser("context", help="导出当前上下文注入块")
+    p.add_argument("--cwd", default="")
+    p.add_argument("--bot", default="")
+    p.add_argument("--json", action="store_true", dest="sub_json")
+
+    sub.add_parser("mcp", help="启动 stdio MCP JSON-RPC 2.0 Server")
+
+    # user
+    p_user = sub.add_parser("user", help="管理主人画像 USER.md")
+    us = p_user.add_subparsers(dest="action", required=True)
+    for act in ("show", "path"):
+        sp = us.add_parser(act)
+        sp.add_argument("--cwd", default="")
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+    sp = us.add_parser("set")
+    sp.add_argument("text")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    # people
+    p_ppl = sub.add_parser("people", help="管理人物档案 people/*.md")
+    ps = p_ppl.add_subparsers(dest="action", required=True)
+    sp = ps.add_parser("ls")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    for act in ("show", "rm"):
+        sp = ps.add_parser(act)
+        sp.add_argument("name")
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+    for act in ("set", "append"):
+        sp = ps.add_parser(act)
+        sp.add_argument("name")
+        sp.add_argument("text")
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    # note
+    p_note = sub.add_parser("note", help="读写按日笔记 memory/YYYY-MM-DD.md")
+    p_note.add_argument("date", nargs="?", default=None)
+    p_note.add_argument("--bot", default="")
+    p_note.add_argument("--append", default=None)
+    p_note.add_argument("--json", action="store_true", dest="sub_json")
+
+    # memories CRUD
+    p_add = sub.add_parser("add", help="新增一条结构化记忆")
+    p_add.add_argument("content")
+    p_add.add_argument("--project", default="")
+    p_add.add_argument("--cwd", default="")
+    p_add.add_argument("--bot", default="")
+    p_add.add_argument("--scope", choices=store.VALID_SCOPES, default=None)
+    dur = p_add.add_mutually_exclusive_group()
+    dur.add_argument("--permanent", action="store_true")
+    dur.add_argument("--temporary", action="store_true")
+    p_add.add_argument("--ttl-days", type=int, default=None)
+    p_add.add_argument("--importance", type=int, default=3)
+    p_add.add_argument("--tags", default="")
+    p_add.add_argument("--json", action="store_true", dest="sub_json")
+
+    p_ls = sub.add_parser("ls", help="按项目优先顺序列出记忆")
+    p_ls.add_argument("--project", default="")
+    p_ls.add_argument("--cwd", default="")
+    p_ls.add_argument("--bot", default="")
+    p_ls.add_argument("--scope", choices=store.VALID_SCOPES, default="")
+    p_ls.add_argument("--limit", type=int, default=30)
+    p_ls.add_argument("--json", action="store_true", dest="sub_json")
+
+    p_get = sub.add_parser("get", help="查看单条记忆")
+    p_get.add_argument("id")
+    p_get.add_argument("--json", action="store_true", dest="sub_json")
+
+    p_rm = sub.add_parser("rm", help="软删除记忆至归档表")
+    p_rm.add_argument("id")
+    p_rm.add_argument("--reason", default="manual")
+    p_rm.add_argument("--json", action="store_true", dest="sub_json")
+
+    p_arch = sub.add_parser("archive", help="查看已归档记忆")
+    p_arch.add_argument("--limit", type=int, default=30)
+    p_arch.add_argument("--json", action="store_true", dest="sub_json")
+
+    p_res = sub.add_parser("restore", help="从归档恢复记忆")
+    p_res.add_argument("id")
+    p_res.add_argument("--json", action="store_true", dest="sub_json")
+
+    p_sleep = sub.add_parser("sleep", help="执行去重/过期/归档清理")
+    p_sleep.add_argument("--ttl-days", type=int, default=store.DEFAULT_TTL_DAYS)
+    p_sleep.add_argument("--archive-days", type=int, default=store.DEFAULT_ARCHIVE_DAYS)
+    p_sleep.add_argument("--json", action="store_true", dest="sub_json")
+
+    # card
+    p_card = sub.add_parser("card", help="管理项目卡片")
+    cs = p_card.add_subparsers(dest="action", required=True)
+    sp = cs.add_parser("ls")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    for act in ("show", "confirm", "reject"):
+        sp = cs.add_parser(act)
+        sp.add_argument("--project", default="")
+        sp.add_argument("--cwd", default="")
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+    sp = cs.add_parser("propose")
+    sp.add_argument("--project", default="")
+    sp.add_argument("--cwd", default="")
+    sp.add_argument("--brief", default=None)
+    sp.add_argument("--focus", default=None)
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    sp = cs.add_parser("set")
+    sp.add_argument("--project", default="")
+    sp.add_argument("--cwd", default="")
+    sp.add_argument("--label", default="")
+    sp.add_argument("--brief", default=None)
+    sp.add_argument("--focus", default=None)
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    # pin
+    p_pin = sub.add_parser("pin", help="管理项目置顶引用")
+    pis = p_pin.add_subparsers(dest="action", required=True)
+    sp = pis.add_parser("ls")
+    sp.add_argument("--project", default="")
+    sp.add_argument("--cwd", default="")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    sp = pis.add_parser("add")
+    sp.add_argument("uri")
+    sp.add_argument("--label", default="")
+    sp.add_argument("--project", default="")
+    sp.add_argument("--cwd", default="")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    sp = pis.add_parser("rm")
+    sp.add_argument("uri")
+    sp.add_argument("--project", default="")
+    sp.add_argument("--cwd", default="")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    # ref
+    p_ref = sub.add_parser("ref", help="管理 URI 对象双链图")
+    rs = p_ref.add_subparsers(dest="action", required=True)
+    sp = rs.add_parser("link")
+    sp.add_argument("from_uri")
+    sp.add_argument("to_uri")
+    sp.add_argument("--label", default="")
+    sp.add_argument("--kind", default="")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    sp = rs.add_parser("unlink")
+    sp.add_argument("from_uri")
+    sp.add_argument("to_uri")
+    sp.add_argument("--json", action="store_true", dest="sub_json")
+    for act in ("backlinks", "outlinks", "related"):
+        sp = rs.add_parser(act)
+        sp.add_argument("uri")
+        sp.add_argument("--json", action="store_true", dest="sub_json")
+
+    args = parser.parse_args()
+    as_json = bool(args.json or getattr(args, "sub_json", False))
+    root = store.default_memory_root()
+
+    if args.cmd == "mcp":
+        return mcp_server.serve(root=root)
+
+    owner_fallback = os.path.join(store.default_app_home(), "bots", "OWNER.md")
+    paths = store.ensure_layout(root, migrate_owner_path=owner_fallback)
+    conn = store.connect(paths["db"])
+    try:
+        if args.cmd == "init":
+            _emit(paths, as_json)
+        elif args.cmd == "stats":
+            _emit(store.memory_stats(conn, root), as_json)
+        elif args.cmd == "bundle":
+            _emit(store.memory_bundle(conn, root, cwd=args.cwd or None, limit=args.limit), as_json)
+        elif args.cmd == "context":
+            text = store.build_file_context(
+                conn,
+                root,
+                cwd=args.cwd or None,
+                bot_home=_bot_home(args.bot),
+                bot_id=args.bot or None,
+            )
+            _emit({"context": text} if as_json else text, as_json)
+        elif args.cmd == "user":
+            if args.action == "path":
+                p = store.user_profile_path(root, cwd=args.cwd or None)
+                _emit({"path": p} if as_json else p, as_json)
+            elif args.action == "show":
+                info = store.read_user_profile(root, cwd=args.cwd or None)
+                _emit(info if as_json else info["content"].rstrip(), as_json)
+            elif args.action == "set":
+                p = store.write_user_profile(root, args.text)
+                _emit({"ok": True, "path": p}, as_json)
+        elif args.cmd == "people":
+            if args.action == "ls":
+                _emit(store.people_list(root), as_json)
+            elif args.action == "show":
+                item = store.people_read(root, args.name)
+                if not item:
+                    raise FileNotFoundError(f"未找到人物档案：{args.name}")
+                _emit(item if as_json else item["content"].rstrip(), as_json)
+            elif args.action == "set":
+                _emit(store.people_write(root, args.name, args.text), as_json)
+            elif args.action == "append":
+                _emit(store.people_append(root, args.name, args.text), as_json)
+            elif args.action == "rm":
+                _emit({"deleted": store.people_delete(root, args.name)}, as_json)
+        elif args.cmd == "note":
+            bh = _bot_home(args.bot)
+            if args.append is not None:
+                res = store.note_append(root, args.append, date_str=args.date, bot_home=bh, author=args.bot)
+                _emit(res, as_json)
+            else:
+                res = store.note_read(root, args.date, bot_home=bh)
+                _emit(res if as_json else (res["content"].rstrip() or f"（{res['date']} 暂无笔记）"), as_json)
+        elif args.cmd == "add":
+            tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+            dur = "temporary" if args.temporary else "permanent"
+            proj = args.project or args.cwd
+            res = store.add_memory(
+                conn,
+                args.content,
+                scope=args.scope,
+                project=proj,
+                bot_id=args.bot,
+                durability=dur,
+                ttl_days=args.ttl_days,
+                importance=args.importance,
+                tags=tags,
+                source="cli",
+            )
+            _emit(res, as_json)
+        elif args.cmd == "ls":
+            items = store.list_memories(
+                conn,
+                project=args.project or args.cwd,
+                bot_id=args.bot,
+                scope=args.scope,
+                limit=args.limit,
+            )
+            if as_json:
+                _emit(items, True)
+            elif not items:
+                print("（暂无记忆）")
+            else:
+                for m in items:
+                    scope_tag = f"{m['scope']}:{m['project_label']}" if m["project_label"] else m["scope"]
+                    dur_tag = "临时" if m["metadata"].get("durability") == "temporary" else "永久"
+                    print(f"[{m['id']}] ({scope_tag} · {dur_tag} · ★{m['metadata'].get('importance', 3)}) {m['content']}")
+        elif args.cmd == "get":
+            item = store.get_memory(conn, args.id, touch_access=True)
+            if not item:
+                raise FileNotFoundError(f"未找到记忆：{args.id}")
+            _emit(item, as_json)
+        elif args.cmd == "rm":
+            res = store.archive_memory(conn, args.id, reason=args.reason)
+            if not res:
+                raise FileNotFoundError(f"未找到记忆：{args.id}")
+            _emit(res, as_json)
+        elif args.cmd == "archive":
+            _emit(store.list_archive(conn, limit=args.limit), as_json)
+        elif args.cmd == "restore":
+            res = store.restore_memory(conn, args.id)
+            if not res:
+                raise FileNotFoundError(f"归档中未找到：{args.id}")
+            _emit(res, as_json)
+        elif args.cmd == "sleep":
+            _emit(store.sleep_cleanup(conn, ttl_days=args.ttl_days, archive_days=args.archive_days), as_json)
+        elif args.cmd == "card":
+            if args.action == "ls":
+                _emit(store.card_list(conn), as_json)
+            elif args.action == "show":
+                card = store.card_get(conn, _resolve_project(args))
+                if as_json:
+                    _emit(card, True)
+                elif not card:
+                    print("（该项目暂无卡片）")
+                else:
+                    print(store.format_project_card_block(card) or json.dumps(card, ensure_ascii=False, indent=2))
+                    if card.get("proposal"):
+                        print("\n待确认提议：\n" + json.dumps(card["proposal"], ensure_ascii=False, indent=2))
+            elif args.action == "propose":
+                _emit(
+                    store.card_propose(
+                        conn,
+                        _resolve_project(args),
+                        brief=args.brief,
+                        focus=args.focus,
+                        reason=args.reason,
+                    ),
+                    as_json,
+                )
+            elif args.action == "set":
+                _require_owner_shell("card set")
+                _emit(
+                    store.card_set(conn, _resolve_project(args), label=args.label, brief=args.brief, focus=args.focus),
+                    as_json,
+                )
+            elif args.action == "confirm":
+                _require_owner_shell("card confirm")
+                _emit(store.card_confirm(conn, _resolve_project(args)), as_json)
+            elif args.action == "reject":
+                _require_owner_shell("card reject")
+                _emit(store.card_reject(conn, _resolve_project(args)), as_json)
+        elif args.cmd == "pin":
+            proj = _resolve_project(args)
+            if args.action == "ls":
+                _emit(store.pins_get(conn, proj), as_json)
+            elif args.action == "add":
+                _emit(store.pins_add(conn, proj, args.uri, label=args.label), as_json)
+            elif args.action == "rm":
+                _emit(store.pins_rm(conn, proj, args.uri), as_json)
+        elif args.cmd == "ref":
+            if args.action == "link":
+                _emit(store.ref_link(conn, args.from_uri, args.to_uri, label=args.label, to_kind=args.kind), as_json)
+            elif args.action == "unlink":
+                _emit({"removed": store.ref_unlink(conn, args.from_uri, args.to_uri)}, as_json)
+            elif args.action == "backlinks":
+                _emit(store.ref_backlinks(conn, args.uri), as_json)
+            elif args.action == "outlinks":
+                _emit(store.ref_outlinks(conn, args.uri), as_json)
+            elif args.action == "related":
+                _emit(store.ref_related(conn, args.uri), as_json)
+        return 0
+    except Exception as exc:
+        print(f"herdr-mem: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
