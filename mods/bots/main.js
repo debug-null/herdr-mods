@@ -299,8 +299,7 @@ export default class BotsShelfView extends View {
     if (checking()) return;
 
     this.loadBundle(cx, false);
-    cx.timer.every(300, (cx) => {
-      if (window()?.visible === false) return;
+    cx.timer.every(120, (cx) => {
       const ver = shared(BOTS_VERSION_KEY) || 0;
       if (ver !== this._seenVer) {
         this._seenVer = ver;
@@ -311,8 +310,14 @@ export default class BotsShelfView extends View {
       this.syncShelfHeight(cx);
     });
     // Minutes on side tasks, and the session each bot would resume.
-    cx.timer.every(30000, (cx) => cx.notify());
-    cx.timer.every(60000, () => runBotCli(["sync"]).catch(() => {}));
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible === false) return;
+      cx.notify();
+    });
+    cx.timer.every(60000, () => {
+      if (window()?.visible === false) return;
+      runBotCli(["sync"]).catch(() => {});
+    });
     cx.spawn(async () => {
       for (;;) this.handleCommand(await nextCommand(), cx);
     });
@@ -350,28 +355,43 @@ export default class BotsShelfView extends View {
     if (this.mode !== "shelf" || checking()) return;
     const root = layout();
     const ribbonNode = findNode(root, RIBBON_NODE_ID);
-    const activeSpaceId = spaces().find((s) => s.active)?.id;
+    const panel = findNode(root, "panel");
+    const panelBody = findNode(root, "panel-body");
+    const activeSpaceId = spaces().find((s) => s.active)?.id || null;
     const botSpaces = shared(BOTS_SPACES_KEY) || {};
-    const inBotSpace = Boolean(activeSpaceId && Object.values(botSpaces).includes(activeSpaceId));
+    const activeBotId = Object.keys(botSpaces).find((id) => botSpaces[id] === activeSpaceId) || null;
+    const inBotSpace = Boolean(activeBotId);
+
     if (ribbonNode && Boolean(ribbonNode.hidden) === inBotSpace) {
       run(inBotSpace ? "layout.show" : "layout.hide", { id: RIBBON_NODE_ID });
     }
-    const panelBody = findNode(root, "panel-body");
-    const activeTool = panelBody?.active || "files";
-    if (this._wasInBotSpace === false && inBotSpace) {
-      if (activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
-      const activeBotId = Object.keys(botSpaces).find((id) => botSpaces[id] === activeSpaceId);
-      if (activeBotId && shared("bots.inspector.bot")?.botId !== activeBotId) {
-        setShared("bots.inspector.bot", { botId: activeBotId, at: Date.now() });
-      }
-      run("layout.select", { stack: "panel-body", child: "bot-inspector" });
-      run("layout.show", { id: "panel" });
-    } else if (this._wasInBotSpace === true && !inBotSpace) {
-      if (activeTool === "bot-inspector") {
-        run("layout.select", { stack: "panel-body", child: this._prevProjectTool || "files" });
+
+    if (this._lastSpaceId === undefined) {
+      this._lastSpaceId = activeSpaceId;
+      this._wasInBotSpace = inBotSpace;
+      return;
+    }
+
+    if (activeSpaceId !== this._lastSpaceId) {
+      const prevInBot = Boolean(this._wasInBotSpace);
+      this._lastSpaceId = activeSpaceId;
+      this._wasInBotSpace = inBotSpace;
+      const activeTool = panelBody?.active || "files";
+      if (inBotSpace) {
+        if (!prevInBot && activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
+        if (shared("bots.inspector.bot")?.botId !== activeBotId) {
+          setShared("bots.inspector.bot", { botId: activeBotId, at: Date.now() });
+        }
+        if (activeTool !== "bot-inspector") {
+          run("layout.select", { stack: "panel-body", child: "bot-inspector" });
+        }
+        if (panel?.hidden) run("layout.show", { id: "panel" });
+      } else if (prevInBot) {
+        if (activeTool === "bot-inspector") {
+          run("layout.select", { stack: "panel-body", child: this._prevProjectTool || "files" });
+        }
       }
     }
-    this._wasInBotSpace = inBotSpace;
   }
 
   syncShelfHeight(cx = null) {
@@ -423,10 +443,19 @@ export default class BotsShelfView extends View {
       this._drawerOverlayId = null;
     }
     const now = Date.now();
-    setShared("bots.inspector.bot", { botId, at: now });
+    const root = layout();
+    const panel = findNode(root, "panel");
+    const panelBody = findNode(root, "panel-body");
+    const activeTool = panelBody?.active || "files";
+    if (!this._wasInBotSpace && activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
+    if (shared("bots.inspector.bot")?.botId !== botId) {
+      setShared("bots.inspector.bot", { botId, at: now });
+    }
     setShared("bots.inspector.tab", { tab, botId, at: now });
-    run("layout.select", { stack: "panel-body", child: "bot-inspector" });
-    run("layout.show", { id: "panel" });
+    if (activeTool !== "bot-inspector") {
+      run("layout.select", { stack: "panel-body", child: "bot-inspector" });
+    }
+    if (panel?.hidden) run("layout.show", { id: "panel" });
   }
 
   handleCommand(raw, cx) {
@@ -466,23 +495,27 @@ export default class BotsShelfView extends View {
 
   /** Its terminal in the middle, the slim command ribbon on top, and details in the right sidebar. */
   openBot(bot, cx) {
-    const focusInspector = () => {
-      const panelBody = findNode(layout(), "panel-body");
-      const activeTool = panelBody?.active || "files";
-      if (activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
-      if (shared("bots.inspector.bot")?.botId !== bot.id) {
-        setShared("bots.inspector.bot", { botId: bot.id, at: Date.now() });
-      }
+    const root = layout();
+    const panel = findNode(root, "panel");
+    const panelBody = findNode(root, "panel-body");
+    const activeTool = panelBody?.active || "files";
+    if (!this._wasInBotSpace && activeTool !== "bot-inspector") this._prevProjectTool = activeTool;
+    if (shared("bots.inspector.bot")?.botId !== bot.id) {
+      setShared("bots.inspector.bot", { botId: bot.id, at: Date.now() });
+    }
+    if (activeTool !== "bot-inspector") {
       run("layout.select", { stack: "panel-body", child: "bot-inspector" });
-      run("layout.show", { id: "panel" });
-    };
+    }
+    if (panel?.hidden) run("layout.show", { id: "panel" });
+
     const show = (space, tab) => {
+      this._lastSpaceId = space || this._lastSpaceId;
+      this._wasInBotSpace = true;
       if (space) run("space.select", { id: space });
       if (tab) run("tab.select", { id: tab });
       this.publishSpaces();
       run("layout.show", { id: RIBBON_NODE_ID });
     };
-    focusInspector();
     const term = homeTerminal(terminals(), bot.id);
     if (term && !agentLeft(term)) return show(term.labels["herdr.space"], term.labels["herdr.tab"]);
     if (this.opening) return;

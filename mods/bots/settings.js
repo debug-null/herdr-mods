@@ -98,6 +98,8 @@ export class BotSettings {
     this.isDrawer = p.mode === "drawer";
     this.fixedBotId = p.botId || null;
     this._cache = {};
+    this._loadSeq = 0;
+    this._loadedBotId = null;
     this.bots = [];
     this.bot = null;
     this.persona = { soul: "", memory: "" };
@@ -133,18 +135,18 @@ export class BotSettings {
         this.shown = true;
         cx.notify();
       });
-      const initialBotId = this.shownBot();
+    }
+    const initialBotId = this.shownBot();
+    if (initialBotId) {
       this._key = `${initialBotId}|${shared(BOTS_VERSION_KEY) || 0}`;
       this.load(initialBotId, cx);
     }
 
-    cx.timer.every(120, (cx) => {
-      if (window()?.visible === false) return;
+    cx.timer.every(60, (cx) => {
       if (!this.isDrawer) {
         const req = shared("bots.inspector.tab");
         if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
           this._seenTabAt = req.at;
-          if (req.botId) this._pendingTab = req.tab;
           this.tab = req.tab;
           this.editing = false;
           cx.notify();
@@ -269,14 +271,14 @@ export class BotSettings {
     });
   }
 
-  /** The panel follows the space on screen, or the most recently clicked bot / first bot. */
+  /** Explicit pinned bot wins (clicking a starting/remote Bot or ribbon button), else active Bot space. */
   shownBot() {
     if (this.fixedBotId) return this.fixedBotId;
+    const pinned = shared("bots.inspector.bot")?.botId;
+    if (pinned) return pinned;
     const active = spaces().find((x) => x.active)?.id;
     const map = shared(BOTS_SPACES_KEY) || {};
-    const bySpace = Object.keys(map).find((id) => map[id] === active);
-    if (bySpace) return bySpace;
-    return shared("bots.inspector.bot")?.botId || this.bots[0]?.id || null;
+    return Object.keys(map).find((id) => map[id] === active) || this.bots[0]?.id || null;
   }
 
   /** The newest line each working side task printed. */
@@ -325,21 +327,17 @@ export class BotSettings {
   }
 
   load(botId, cx) {
+    const seq = ++this._loadSeq;
     if (!botId) {
+      this._loadedBotId = null;
       this.bot = null;
       this.watchBotHome(null, null, cx);
       return cx.notify();
     }
-    const switched = this.bot?.id !== botId;
-    const hadBot = Boolean(this.bot);
+    const switched = this._loadedBotId !== botId;
+    this._loadedBotId = botId;
     if (switched) {
       const cached = this._cache?.[botId];
-      if (this._pendingTab) {
-        this.tab = this._pendingTab;
-        this._pendingTab = null;
-      } else if (hadBot && !this.fixedBotId) {
-        this.tab = "now";
-      }
       if (cached) {
         this.applyDetail(cached, botId, { resetEditing: true });
       } else {
@@ -360,10 +358,11 @@ export class BotSettings {
         const detail = await botCli(["show", botId, "--json"]);
         if (!this._cache) this._cache = {};
         this._cache[botId] = detail;
-        if (this.shownBot() !== botId) return;
+        if (seq !== this._loadSeq || this.shownBot() !== botId) return;
         this.applyDetail(detail, botId, { resetEditing: false });
         if (this.persona.home) this.watchBotHome(botId, this.persona.home, cx);
       } catch (e) {
+        if (seq !== this._loadSeq) return;
         this.error = String(e?.message || e);
       }
       cx.notify();
@@ -1434,18 +1433,6 @@ export class BotSettings {
         this._seenTabAt = req.at;
         this.tab = req.tab;
         this.editing = false;
-      }
-      const curBotId = this.shownBot();
-      if (curBotId && this.bot?.id !== curBotId && this._cache?.[curBotId]) {
-        const cached = this._cache[curBotId];
-        if (Array.isArray(cached.bots)) this.bots = cached.bots;
-        this.bot = this.bots.find((b) => b.id === curBotId) || cached.bot;
-        this.persona = cached.persona || { soul: "", memory: "" };
-        this.skills = cached.skills || [];
-        this.log = cached.log || [];
-        this.mcp = cached.mcp || [];
-        this.inherited = cached.mcpInherited || [];
-        this.schedule = cached.schedule || [];
       }
     }
     const closeDrawer = () => {

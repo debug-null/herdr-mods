@@ -74,6 +74,9 @@ function avatarOf(bot, size, t, radius = 7) {
 export class BotRibbon {
   init(cx) {
     this._cache = {};
+    this._loadSeq = 0;
+    this._loadedBotId = null;
+    this.error = null;
     this.bots = [];
     this.bot = null;
     this.persona = { memory: "" };
@@ -88,13 +91,20 @@ export class BotRibbon {
     this._checkingJobs = false;
     if (checking()) return;
 
-    cx.timer.every(300, (cx) => {
-      if (window()?.visible === false) return;
+    const initialBotId = this.shownBot();
+    if (initialBotId) {
+      this._key = `${initialBotId}|${shared(BOTS_VERSION_KEY) || 0}`;
+      this.load(initialBotId, cx);
+    }
+
+    cx.timer.every(100, (cx) => {
       const botId = this.shownBot();
       const key = `${botId}|${shared(BOTS_VERSION_KEY) || 0}`;
-      if (key === this._key) return;
-      this._key = key;
-      this.load(botId, cx);
+      if (key !== this._key) {
+        this._key = key;
+        this.load(botId, cx);
+      }
+      this.syncHeightFromState();
     });
     cx.timer.every(2500, (cx) => {
       if (window()?.visible === false) return;
@@ -129,13 +139,17 @@ export class BotRibbon {
   }
 
   load(botId, cx) {
+    const seq = ++this._loadSeq;
     if (!botId) {
+      this._loadedBotId = null;
       this.bot = null;
+      this.error = null;
       this.syncHeight(false);
       cx.notify();
       return;
     }
-    const switched = this.bot?.id !== botId;
+    const switched = this._loadedBotId !== botId;
+    this._loadedBotId = botId;
     if (switched) {
       const cached = this._cache?.[botId];
       if (cached) {
@@ -146,6 +160,7 @@ export class BotRibbon {
         this.log = cached.log || [];
         this.mcp = cached.mcp || [];
         this.schedule = cached.schedule || [];
+        this.error = null;
       } else {
         this.bot = null;
         this.log = [];
@@ -153,7 +168,9 @@ export class BotRibbon {
         this.skills = [];
         this.schedule = [];
         this.persona = { memory: "" };
+        this.error = null;
       }
+      this.syncHeightFromState();
       cx.notify();
     }
     cx.spawn(async (cx) => {
@@ -161,7 +178,7 @@ export class BotRibbon {
         const detail = await botCli(["show", botId, "--json"]);
         if (!this._cache) this._cache = {};
         this._cache[botId] = detail;
-        if (this.shownBot() !== botId) return;
+        if (seq !== this._loadSeq || this.shownBot() !== botId) return;
         if (Array.isArray(detail.bots)) this.bots = detail.bots;
         this.bot = this.bots.find((b) => b.id === botId) || detail.bot;
         this.persona = detail.persona || { memory: "" };
@@ -169,9 +186,22 @@ export class BotRibbon {
         this.log = detail.log || [];
         this.mcp = detail.mcp || [];
         this.schedule = detail.schedule || [];
-      } catch {}
+        this.error = null;
+        this.syncHeightFromState();
+      } catch (e) {
+        if (seq !== this._loadSeq) return;
+        this.error = String(e?.message || e);
+      }
       cx.notify();
     });
+  }
+
+  syncHeightFromState() {
+    if (!this.bot) return this.syncHeight(false);
+    const view = botView(this.bot, { terminals: terminals(), agents: agents(), bots: this.bots });
+    const needs = view.tasks.filter((k) => k.state === "needs");
+    const hasNeeds = needs.length > 0 || view.term?.status === "blocked";
+    this.syncHeight(hasNeeds);
   }
 
   syncHeight(hasNeeds) {
@@ -288,7 +318,6 @@ export class BotRibbon {
     const t = theme();
     const bot = this.bot;
     if (!bot) {
-      this.syncHeight(false);
       return h_flex()
         .id("bot-ribbon-empty")
         .w_full()
@@ -298,7 +327,12 @@ export class BotRibbon {
         .bg(t.chrome)
         .border_b(1)
         .border_color(t.border)
-        .child(div().text_size(11.5).text_color(t.dim).child(this.shownBot() ? "正在读取 Bot 状态…" : "未选择 Bot"));
+        .child(
+          div()
+            .text_size(11.5)
+            .text_color(this.error ? t.blocked : t.dim)
+            .child(this.error ? `读取失败：${this.error}` : this.shownBot() ? "正在读取 Bot 状态…" : "未选择 Bot"),
+        );
     }
 
     const view = botView(bot, { terminals: terminals(), agents: agents(), bots: this.bots });
@@ -308,7 +342,6 @@ export class BotRibbon {
     const botBlocked = view.term?.status === "blocked";
     const needsTotal = needs.length + (botBlocked ? 1 : 0);
     const hasNeeds = needsTotal > 0;
-    this.syncHeight(hasNeeds);
 
     const agentLabel = BOT_AGENT_CATALOG.find((a) => a.id === bot.agent)?.name || bot.agent;
     const statusDot =
