@@ -72,6 +72,90 @@ function folderLabel(cwd) {
   return base || cwd;
 }
 
+const SHELLS = new Set(["zsh", "bash", "sh", "fish", "nu", "dash", "ksh"]);
+
+export function normalizeStatus(raw) {
+  if (raw && typeof raw === "object") {
+    return {
+      state: typeof raw.state === "string" && raw.state ? raw.state : "",
+      app: typeof raw.app === "string" ? raw.app : "",
+      msg: typeof raw.msg === "string" ? raw.msg : "",
+    };
+  }
+  if (typeof raw === "string" && raw) {
+    return { state: raw, app: "", msg: "" };
+  }
+  return { state: "", app: "", msg: "" };
+}
+
+export function extractApp(term) {
+  const st = normalizeStatus(term?.status);
+  return st.app || term?.foreground?.name || term?.agent || term?.program || "";
+}
+
+export function topicOf(title) {
+  const s = String(title || "")
+    .replace(/^\W*(devin|claude|codex|omp|pi|opencode|oc|antigravity|agy)\s*[:|·-]\s*/i, "")
+    .trim();
+  return /^(devin|claude code|claude|codex|omp|pi|opencode|antigravity)?$/i.test(s) ? "" : s;
+}
+
+export function resolveTerminalTitle(term) {
+  if (!term) return "";
+  const labels = term.labels || {};
+  const botTitle = String(labels["herdr.bot_title"] || "").trim();
+  if (botTitle) return botTitle;
+
+  const rawTitle = String(term.title || "").trim();
+  const bareShell = SHELLS.has(rawTitle.replace(/^-/, "").toLowerCase());
+  if (rawTitle && !bareShell && rawTitle !== term.address) {
+    return rawTitle;
+  }
+
+  const name = String(term.name || "").trim();
+  if (name) return name;
+
+  const app = extractApp(term);
+  const where = String(labels.where || term.where || "").trim();
+  if (where) {
+    if (/\/\s*\d+$/.test(where) && app) return `${app} · ${where}`;
+    return where;
+  }
+
+  const folder = folderLabel(term.cwd);
+  if (folder && folder !== "其他") {
+    return app ? `${app} · ${folder}` : folder;
+  }
+  return term.address || "";
+}
+
+export function resolveGroupName(term) {
+  const where = String(term?.labels?.where || term?.where || "").trim();
+  const idx = where.indexOf(" / ");
+  if (idx > 0) return where.slice(0, idx).trim();
+  return folderLabel(term?.cwd);
+}
+
+export function isInternalTerminal(term) {
+  if (!term) return false;
+  if (term.name === "sched-engine") return true;
+  const labels = term.labels || {};
+  if (labels["herdr.space"] || labels["herdr.bot"] || labels["herdr.bot_owner"]) return false;
+  return String(term.cwd || "").endsWith("/sched");
+}
+
+function cleanPreview(text) {
+  return String(text || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+function isBareShellForeground(term) {
+  const fg = String(term?.foreground?.name || term?.agent || "").replace(/^-/, "").toLowerCase();
+  return SHELLS.has(fg);
+}
+
 function readJsonSafe(filePath, fallback) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -111,16 +195,45 @@ export class HerdrAdapter {
     return { stdout: String(stdout || ""), stderr: String(stderr || "") };
   }
 
+  async getTerminalDetail(addr) {
+    try {
+      const { stdout } = await this.runCmd(this.herdrCoreBin, ["get", String(addr), "--json"], 6_000);
+      const parsed = JSON.parse(stdout || "null");
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   async listTerminals() {
+    let list = [];
     try {
       const { stdout } = await this.runCmd(this.herdrCoreBin, ["ls", "--json"], 10_000);
       const parsed = JSON.parse(stdout || "[]");
-      if (Array.isArray(parsed)) return parsed;
-      if (Array.isArray(parsed?.terminals)) return parsed.terminals;
-      return [];
+      if (Array.isArray(parsed)) list = parsed;
+      else if (Array.isArray(parsed?.terminals)) list = parsed.terminals;
     } catch {
       return [];
     }
+
+    // `herdr-core ls --json` omits title, labels, and foreground; enrich live entries in parallel.
+    const enriched = await Promise.all(
+      list.map(async (entry) => {
+        if (!entry || !entry.address) return entry;
+        const needsDetail =
+          entry.state === "live" && (!entry.labels || entry.title === undefined);
+        if (!needsDetail) return entry;
+        const detail = await this.getTerminalDetail(entry.address);
+        if (!detail) return entry;
+        return {
+          ...entry,
+          ...detail,
+          labels: detail.labels || entry.labels || {},
+          where: detail.labels?.where || entry.where || "",
+        };
+      }),
+    );
+    return enriched;
   }
 
   async listBotsBundle() {
@@ -175,8 +288,11 @@ export class HerdrAdapter {
 
   async readScreen(addr, lines = 160) {
     const safeLines = Math.max(0, Math.min(1000, Number(lines) || 0));
-    const terminals = await this.listTerminals();
-    const terminal = terminals.find((t) => t.address === addr || t.name === addr) || null;
+    let terminal = await this.getTerminalDetail(addr);
+    if (!terminal) {
+      const terminals = await this.listTerminals();
+      terminal = terminals.find((t) => t.address === addr || t.name === addr) || null;
+    }
     const { stdout } = await this.runCmd(
       this.herdrCoreBin,
       ["read", String(addr), "--lines", String(safeLines)],
@@ -184,7 +300,8 @@ export class HerdrAdapter {
     );
     const raw = String(stdout || "");
     const clean = stripAnsi(raw);
-    const status = terminal?.status || "unknown";
+    const statusObj = normalizeStatus(terminal?.status);
+    const status = statusObj.state || "idle";
     const quickActions = detectPromptActions(raw, status);
     return {
       addr: terminal?.address || addr,
@@ -192,11 +309,13 @@ export class HerdrAdapter {
         ? {
             address: terminal.address,
             name: terminal.name || "",
-            title: terminal.title || "",
+            title: resolveTerminalTitle(terminal),
             cwd: terminal.cwd || "",
-            status: terminal.status || "idle",
-            app: terminal.app || terminal.program || "",
+            status,
+            statusMsg: statusObj.msg,
+            app: extractApp(terminal),
             labels: terminal.labels || {},
+            where: terminal.labels?.where || terminal.where || "",
           }
         : null,
       raw,
@@ -216,7 +335,7 @@ export class HerdrAdapter {
     const schedules = this.listSchedules();
 
     const byAddress = new Map();
-    const botTermById = new Map();
+    const botTermsById = new Map();
     const sideTasksByOwner = new Map();
     const projectTerminals = [];
 
@@ -227,43 +346,66 @@ export class HerdrAdapter {
       const labels = term.labels || {};
       const botId = labels["herdr.bot"];
       const ownerId = labels["herdr.bot_owner"];
+      const statusObj = normalizeStatus(term.status);
+      const app = extractApp(term);
 
       if (botId) {
-        botTermById.set(botId, term);
+        if (!botTermsById.has(botId)) botTermsById.set(botId, []);
+        botTermsById.get(botId).push(term);
       } else if (ownerId) {
         if (!sideTasksByOwner.has(ownerId)) sideTasksByOwner.set(ownerId, []);
         sideTasksByOwner.get(ownerId).push({
           address: addr,
           ownerId,
-          title: labels["herdr.bot_title"] || term.title || term.name || addr,
+          title: resolveTerminalTitle(term),
           cwd: term.cwd || "",
-          status: term.status || labels["herdr.bot_state"] || "idle",
-          app: term.app || term.program || "",
-          updatedAt: term.updated_at || term.updatedAt || 0,
+          status: statusObj.state || labels["herdr.bot_state"] || "idle",
+          statusMsg: statusObj.msg,
+          app,
+          updatedAt: term.status_ms || term.updated_at || term.updatedAt || 0,
         });
-      } else {
+      } else if (!isInternalTerminal(term)) {
         projectTerminals.push({
           address: addr,
           name: term.name || "",
-          title: term.title || term.name || addr,
+          title: resolveTerminalTitle(term),
           cwd: term.cwd || "",
-          group: folderLabel(term.cwd),
-          status: term.status || "idle",
-          app: term.app || term.program || "",
+          group: resolveGroupName(term),
+          status: statusObj.state || "idle",
+          statusMsg: statusObj.msg,
+          app,
+          where: labels.where || term.where || "",
           labels,
         });
       }
     }
 
     const bots = rawBots.map((bot) => {
-      const term = botTermById.get(bot.id) || null;
+      const candidates = botTermsById.get(bot.id) || [];
+      const term =
+        candidates.find((t) => {
+          const chat = t.labels?.["herdr.bot_chat"];
+          return !chat || chat === `home-${bot.id}`;
+        }) ||
+        candidates[0] ||
+        null;
       const tasks = sideTasksByOwner.get(bot.id) || [];
       const botSchedules = schedules.filter((s) => s.botId === bot.id && s.enabled);
       const unreadEvents = events.filter((e) => (e.bot_id === bot.id || e.to_bot === bot.id) && !e.read).length;
 
-      let status = term?.status || "offline";
+      const statusObj = normalizeStatus(term?.status);
+      const leftToShell = Boolean(term && !statusObj.state && isBareShellForeground(term));
+      let status = !term ? "offline" : statusObj.state || "idle";
       if (tasks.some((k) => k.status === "blocked")) status = "blocked";
       else if (status === "idle" && tasks.some((k) => k.status === "working")) status = "working";
+
+      const termTopic = topicOf(term?.title);
+      const activeChatTitle = String(bot.active_chat?.title || "").trim();
+      const preview = cleanPreview(
+        bot.active_chat?.last_preview ||
+          (Array.isArray(bot.chats) ? bot.chats.find((c) => c.is_home)?.last_preview : "") ||
+          "",
+      );
 
       return {
         id: bot.id,
@@ -274,6 +416,10 @@ export class HerdrAdapter {
         color: bot.color || "#60A5FA",
         avatar: bot.avatar || "",
         status,
+        statusMsg: leftToShell ? "终端空闲" : statusObj.msg,
+        topic: termTopic || (activeChatTitle !== "主对话" ? activeChatTitle : ""),
+        preview,
+        where: term?.labels?.where || term?.where || "",
         online: Boolean(term),
         address: term?.address || "",
         cwd: term?.cwd || bot.cwd || "",
@@ -307,7 +453,7 @@ export class HerdrAdapter {
     }
 
     // 2. Blocked live terminals (fetch tail screen to show exact prompt)
-    const blockedTerms = terminals.filter((t) => t.status === "blocked").slice(0, 8);
+    const blockedTerms = terminals.filter((t) => normalizeStatus(t.status).state === "blocked").slice(0, 8);
     await Promise.all(
       blockedTerms.map(async (term) => {
         const addr = term.address;
@@ -335,11 +481,11 @@ export class HerdrAdapter {
           botId: bot?.id || "",
           botName: bot?.name || "",
           botColor: bot?.color || "#F87171",
-          title: labels["herdr.bot_title"] || term.title || term.name || addr,
+          title: resolveTerminalTitle(term),
           cwd: term.cwd || "",
           summary: tail || "终端等待你的确认或输入",
           quickActions,
-          at: term.updated_at || Date.now(),
+          at: term.status_ms || term.updated_at || Date.now(),
         });
       }),
     );

@@ -461,17 +461,19 @@ function renderBotsTab() {
       const subTasks = b.taskCount ? `<span class="meta-tag">支线 ${b.taskCount}</span>` : "";
       const sched = b.scheduleCount ? `<span class="meta-tag">定时 ${b.scheduleCount}</span>` : "";
       const model = b.model ? `<span class="meta-tag">${escapeHtml(b.model)}</span>` : "";
+      const agentTag = `<span class="meta-tag">${escapeHtml(b.agent)}</span>`;
+      const desc = b.topic || b.statusMsg || b.preview || b.role || (b.online ? "在线" : "点开即启动");
       return `
         <button class="bot-card ${escapeHtml(b.status)}" data-open-bot-id="${escapeHtml(b.id)}">
           <div class="card-row">
             <div class="avatar-dot" style="background:${escapeHtml(b.color || "#60A5FA")}">${escapeHtml(initial)}</div>
             <div class="card-main">
               <div class="card-title">${escapeHtml(b.name)}</div>
-              <div class="card-sub">${escapeHtml(b.agent)}${b.role ? ` · ${escapeHtml(b.role)}` : ""}</div>
+              <div class="card-sub">${escapeHtml(desc)}</div>
             </div>
             <span class="status-pill ${escapeHtml(b.status)}">${statusLabel(b.status)}</span>
           </div>
-          ${subTasks || sched || model ? `<div class="meta-row">${model}${subTasks}${sched}</div>` : ""}
+          <div class="meta-row">${agentTag}${model}${subTasks}${sched}</div>
         </button>`;
     })
     .join("");
@@ -495,7 +497,7 @@ function renderTermsTab() {
               <span class="status-dot ${escapeHtml(t.status)}"></span>
               <div class="card-main">
                 <div class="card-title">${escapeHtml(t.title || t.name || t.address)}</div>
-                <div class="card-sub">${escapeHtml(t.app || "terminal")} · ${escapeHtml(t.address)}</div>
+                <div class="card-sub">${escapeHtml(t.app || "terminal")} · ${escapeHtml(t.address)}${t.statusMsg ? ` · ${escapeHtml(t.statusMsg)}` : ""}</div>
               </div>
               <span class="status-pill ${escapeHtml(t.status)}">${statusLabel(t.status)}</span>
             </div>
@@ -558,7 +560,7 @@ function renderEventsTab() {
               </div>
               <span class="status-pill ${escapeHtml(e.state || "")}">${statusLabel(e.state || "done")}</span>
             </div>
-            ${e.summary || e.message ? `<div style="font-size:13px;color:var(--muted)">${escapeHtml(e.summary || e.message)}</div>` : ""}
+            ${e.summary || e.message ? `<div class="event-summary clamped" data-toggle-clamp="1">${escapeHtml(e.summary || e.message)}</div>` : ""}
           </div>`,
           )
           .join("")
@@ -596,7 +598,7 @@ function renderQuickbarHtml() {
 function renderDetailView() {
   const bot = currentBot();
   const meta = currentTerminalMeta();
-  const title = meta?.title || bot?.name || state.detail.addr || "会话";
+  const title = state.screen?.terminal?.title || meta?.title || bot?.name || state.detail.addr || "会话";
   const status = meta?.status || bot?.status || "offline";
   const cwd = meta?.cwd || bot?.cwd || "";
 
@@ -782,6 +784,11 @@ function bindHomeEvents() {
     el.addEventListener("click", () => {
       state.eventFilter = el.dataset.evFilter;
       render();
+    });
+  });
+  document.querySelectorAll("[data-toggle-clamp]").forEach((el) => {
+    el.addEventListener("click", () => {
+      el.classList.toggle("clamped");
     });
   });
   document.querySelectorAll("[data-open-bot-id]").forEach((el) => {

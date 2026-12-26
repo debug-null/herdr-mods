@@ -413,6 +413,22 @@ button, input, textarea {
   padding: 2px 7px;
 }
 
+.event-summary {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: pointer;
+}
+
+.event-summary.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+}
+
 .empty-box {
   text-align: center;
   padding: 36px 20px;
