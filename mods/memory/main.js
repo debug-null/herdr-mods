@@ -110,29 +110,34 @@ export default class MemoryPanel extends View {
     this.busy = true;
     this.notice = "";
     this.error = "";
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const r = await exec(this.cliPath(), [...args, "--json"], { timeout: 12000 });
-        if (r.code !== 0) {
-          throw new Error(String(r.stderr || r.stdout || `退出码 ${r.code}`).trim());
+    try {
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const r = await exec(this.cliPath(), [...args, "--json"], { timeout: 12000 });
+          if (r.code !== 0) {
+            throw new Error(String(r.stderr || r.stdout || `退出码 ${r.code}`).trim());
+          }
+          if (clearMem) this.memInput.set_value("");
+          if (clearNote) this.noteInput.set_value("");
+          if (successMsg) {
+            this.notice = successMsg;
+            notify({ title: successMsg, body: "", level: "info" });
+          }
+          await this.refreshNow();
+        } catch (e) {
+          const msg = String(e?.message ?? e);
+          this.error = msg;
+          notify({ title: "记忆操作失败", body: msg.slice(0, 180), level: "error" });
+        } finally {
+          this.busy = false;
+          cx.notify();
         }
-        if (clearMem) this.memInput.set_value("");
-        if (clearNote) this.noteInput.set_value("");
-        if (successMsg) {
-          this.notice = successMsg;
-          notify({ title: successMsg, body: "", level: "info" });
-        }
-        await this.refreshNow();
-      } catch (e) {
-        const msg = String(e?.message ?? e);
-        this.error = msg;
-        notify({ title: "记忆操作失败", body: msg.slice(0, 180), level: "error" });
-      } finally {
-        this.busy = false;
-        cx.notify();
-      }
-    });
+      });
+    } catch (e) {
+      this.busy = false;
+      throw e;
+    }
   }
 
   async refreshNow() {
@@ -168,7 +173,7 @@ export default class MemoryPanel extends View {
     }
   }
 
-  render(cx) {
+  render() {
     const t = theme();
     const d = this.data;
     const stats = d?.stats || {};
@@ -209,7 +214,7 @@ export default class MemoryPanel extends View {
         .when(!disabled, (el) =>
           el.cursor_pointer().hover((s) => s.bg(primary ? t.solid : danger ? withAlpha(t.blocked, "26") : t.hover)),
         )
-        .when(!disabled, (el) => el.on_click(() => onClick()))
+        .when(!disabled, (el) => el.on_click((_e, cx) => onClick(cx)))
         .child(label);
 
     const cardBox = (children, accentBorder = null) =>
@@ -309,14 +314,14 @@ export default class MemoryPanel extends View {
                             `card-ok-${c.label}`,
                             "确认采纳",
                             true,
-                            () => this.runCli(cx, ["card", "confirm", "--project", c.project], "已确认更新项目卡片"),
+                            (cx) => this.runCli(cx, ["card", "confirm", "--project", c.project], "已确认更新项目卡片"),
                             this.busy,
                           ),
                           btn(
                             `card-no-${c.label}`,
                             "驳回",
                             false,
-                            () => this.runCli(cx, ["card", "reject", "--project", c.project], "已驳回提议"),
+                            (cx) => this.runCli(cx, ["card", "reject", "--project", c.project], "已驳回提议"),
                             this.busy,
                             true,
                           ),
@@ -376,7 +381,7 @@ export default class MemoryPanel extends View {
                 "note-append-btn",
                 "追加",
                 true,
-                () => {
+                (cx) => {
                   const text = this.noteInput.value().trim();
                   if (!text) return;
                   this.runCli(cx, ["note", "--append", text], "已追加到今日笔记", { clearNote: true });
@@ -427,7 +432,7 @@ export default class MemoryPanel extends View {
                 `res-${a.id}`,
                 "恢复",
                 false,
-                () => this.runCli(cx, ["restore", a.id], "已恢复记忆"),
+                (cx) => this.runCli(cx, ["restore", a.id], "已恢复记忆"),
                 this.busy,
               ),
             ]),
@@ -576,7 +581,7 @@ export default class MemoryPanel extends View {
                 "mem-add-btn-n",
                 this.busy ? "写入中…" : "写入",
                 true,
-                () => {
+                (cx) => {
                   const text = this.memInput.value().trim();
                   if (!text) return;
                   const args = ["add", text];
@@ -630,7 +635,7 @@ export default class MemoryPanel extends View {
                           `mem-rm-${m.id}`,
                           "归档",
                           false,
-                          () => this.runCli(cx, ["rm", m.id], "已移入归档"),
+                          (cx) => this.runCli(cx, ["rm", m.id], "已移入归档"),
                           this.busy,
                           true,
                         ),
@@ -676,9 +681,9 @@ export default class MemoryPanel extends View {
                       .child(`记忆 ${totalMem} · 卡片 ${totalCards}`),
                   ]),
                   h_flex().gap(5).flex_none().children([
-                    btn("mem-sleep", "整理", false, () => this.runCli(cx, ["sleep"], "已完成记忆整理"), this.busy),
-                    btn("mem-refresh", "刷新", false, () => this.refresh(cx), this.busy),
-                    btn("mem-dir", "目录", false, () => this.openDir(cx)),
+                    btn("mem-sleep", "整理", false, (cx) => this.runCli(cx, ["sleep"], "已完成记忆整理"), this.busy),
+                    btn("mem-refresh", "刷新", false, (cx) => this.refresh(cx), this.busy),
+                    btn("mem-dir", "目录", false, (cx) => this.openDir(cx)),
                     btn("mem-full", "全屏", false, () => this.openFullTab()),
                   ]),
                 ]),

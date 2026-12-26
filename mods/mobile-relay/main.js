@@ -160,44 +160,49 @@ export default class MobileRelay extends View {
     this.busy = true;
     this.notice = "";
     this.noticeTone = "info";
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const res = await fetch(`${ADMIN_BASE}${subpath}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body || {}),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        if (data.activeInvite && !data.relay) {
-          if (this.status) {
-            if (data.kind === "machine") {
-              this.status = { ...this.status, activeMachineInvite: data.activeMachineInvite || data.activeInvite };
-            } else {
-              this.status = { ...this.status, activeInvite: data.activeInvite };
+    try {
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const res = await fetch(`${ADMIN_BASE}${subpath}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body || {}),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.activeInvite && !data.relay) {
+            if (this.status) {
+              if (data.kind === "machine") {
+                this.status = { ...this.status, activeMachineInvite: data.activeMachineInvite || data.activeInvite };
+              } else {
+                this.status = { ...this.status, activeInvite: data.activeInvite };
+              }
             }
+          } else {
+            this.dirtyConfig = false;
+            this.relayKeyInput.set_value("");
+            this.applyStatus(data);
           }
-        } else {
-          this.dirtyConfig = false;
-          this.relayKeyInput.set_value("");
-          this.applyStatus(data);
+          if (successMsg) {
+            this.notice = successMsg;
+            this.noticeTone = "info";
+            notify({ title: successMsg, body: "", level: "info" });
+          }
+        } catch (e) {
+          const msg = String(e?.message ?? e);
+          this.notice = `操作失败：${msg}`;
+          this.noticeTone = "error";
+          notify({ title: "操作失败", body: msg, level: "error" });
+        } finally {
+          this.busy = false;
+          cx.notify();
         }
-        if (successMsg) {
-          this.notice = successMsg;
-          this.noticeTone = "info";
-          notify({ title: successMsg, body: "", level: "info" });
-        }
-      } catch (e) {
-        const msg = String(e?.message ?? e);
-        this.notice = `操作失败：${msg}`;
-        this.noticeTone = "error";
-        notify({ title: "操作失败", body: msg, level: "error" });
-      } finally {
-        this.busy = false;
-        cx.notify();
-      }
-    });
+      });
+    } catch (e) {
+      this.busy = false;
+      throw e;
+    }
   }
 
   probePeer(cx, name) {
@@ -232,39 +237,44 @@ export default class MobileRelay extends View {
     this.busy = true;
     this.notice = action === "stop" ? "正在停止服务…" : "正在启动服务…";
     this.noticeTone = "info";
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const cli = `${appHome()}/mobile/herdr-mobile`;
-        const r = await exec(cli, ["service", action], { timeout: 20000 });
-        if (r.code !== 0) {
-          const msg = String(r.stderr || r.stdout || "").trim() || `退出码 ${r.code}`;
-          this.notice = `服务操作失败：${msg.split("\n").slice(-3).join(" | ")}`;
+    try {
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const cli = `${appHome()}/mobile/herdr-mobile`;
+          const r = await exec(cli, ["service", action], { timeout: 20000 });
+          if (r.code !== 0) {
+            const msg = String(r.stderr || r.stdout || "").trim() || `退出码 ${r.code}`;
+            this.notice = `服务操作失败：${msg.split("\n").slice(-3).join(" | ")}`;
+            this.noticeTone = "error";
+            notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
+            return;
+          }
+          await cx.sleep(800);
+          this.notice = "";
+          this.noticeTone = "info";
+          this.refresh(cx);
+        } catch (e) {
+          const raw = String(e?.message ?? e);
+          const hint = /no such file|enoent|not found/i.test(raw)
+            ? "（请先在 herdr-mods 目录运行 ./install.sh 安装后台服务）"
+            : "";
+          const msg = `${raw}${hint}`;
+          this.notice = `服务操作失败：${msg}`;
           this.noticeTone = "error";
           notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
-          return;
+        } finally {
+          this.busy = false;
+          cx.notify();
         }
-        await cx.sleep(800);
-        this.notice = "";
-        this.noticeTone = "info";
-        this.refresh(cx);
-      } catch (e) {
-        const raw = String(e?.message ?? e);
-        const hint = /no such file|enoent|not found/i.test(raw)
-          ? "（请先在 herdr-mods 目录运行 ./install.sh 安装后台服务）"
-          : "";
-        const msg = `${raw}${hint}`;
-        this.notice = `服务操作失败：${msg}`;
-        this.noticeTone = "error";
-        notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
-      } finally {
-        this.busy = false;
-        cx.notify();
-      }
-    });
+      });
+    } catch (e) {
+      this.busy = false;
+      throw e;
+    }
   }
 
-  render(cx) {
+  render() {
     const t = theme();
     const s = this.status;
     const running = Boolean(s);
@@ -323,7 +333,7 @@ export default class MobileRelay extends View {
         .when(!disabled, (d) =>
           d.cursor_pointer().hover((d2) => d2.bg(primary ? t.solid : danger ? withAlpha(t.blocked, "26") : t.hover)),
         )
-        .when(!disabled, (d) => d.on_click(() => onClick()))
+        .when(!disabled, (d) => d.on_click((_e, cx) => onClick(cx)))
         .child(label);
 
     const card = (children) =>
@@ -365,7 +375,7 @@ export default class MobileRelay extends View {
         .bg(active ? withAlpha(t.accent, "22") : t.background)
         .border_color(active ? t.accent : t.border)
         .text_color(active ? t.accent : disabled ? t.dim : t.muted)
-        .when(!disabled, (d) => d.cursor_pointer().on_click(() => onClick()))
+        .when(!disabled, (d) => d.cursor_pointer().on_click((_e, cx) => onClick(cx)))
         .child(label);
 
     const devices = s?.devices || [];
@@ -432,7 +442,7 @@ export default class MobileRelay extends View {
                           "enable-lan-quick",
                           "开启局域网直连测试",
                           true,
-                          () => this.postAdmin(cx, "/api/admin/config", { lanEnabled: true }, "已开启局域网直连"),
+                          (cx) => this.postAdmin(cx, "/api/admin/config", { lanEnabled: true }, "已开启局域网直连"),
                           this.busy,
                         ),
                       ])
@@ -495,7 +505,7 @@ export default class MobileRelay extends View {
                   "refresh-pair",
                   "刷新",
                   false,
-                  () => this.postAdmin(cx, "/api/admin/pair", { label: "mobile" }, "已刷新配对码"),
+                  (cx) => this.postAdmin(cx, "/api/admin/pair", { label: "mobile" }, "已刷新配对码"),
                   this.busy,
                 ),
               ]),
@@ -525,7 +535,7 @@ export default class MobileRelay extends View {
                 this.lanDraft ? "已开启" : "已关闭",
                 this.lanDraft,
                 !running,
-                () => {
+                (cx) => {
                   this.lanDraft = !this.lanDraft;
                   this.dirtyConfig = true;
                   cx.notify();
@@ -549,7 +559,7 @@ export default class MobileRelay extends View {
                 "save-config",
                 this.busy ? "保存中…" : "保存并应用",
                 true,
-                () => {
+                (cx) => {
                   const payload = {
                     relayUrl: this.relayUrlInput.value().trim(),
                     lanEnabled: this.lanDraft,
@@ -641,7 +651,7 @@ export default class MobileRelay extends View {
                                 `probe-${peer.name}`,
                                 isProbing ? "测速中…" : "测速检测",
                                 false,
-                                () => this.probePeer(cx, peer.name),
+                                (cx) => this.probePeer(cx, peer.name),
                                 isProbing,
                               ),
                             ]),
@@ -649,16 +659,16 @@ export default class MobileRelay extends View {
                             .gap(6)
                             .flex_wrap()
                             .children([
-                              tabChip(`pm-${peer.name}-auto`, "自动测速", curMode === "auto", false, () =>
+                              tabChip(`pm-${peer.name}-auto`, "自动测速", curMode === "auto", false, (cx) =>
                                 this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "auto" }, `${peer.name} 已切为自动测速`),
                               ),
-                              tabChip(`pm-${peer.name}-lan`, "局域网", curMode === "lan", !peer.lanUrl, () =>
+                              tabChip(`pm-${peer.name}-lan`, "局域网", curMode === "lan", !peer.lanUrl, (cx) =>
                                 this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "lan" }, `${peer.name} 已切为局域网直连`),
                               ),
-                              tabChip(`pm-${peer.name}-ts`, "Tailscale", curMode === "tailscale", !peer.tailscaleUrl, () =>
+                              tabChip(`pm-${peer.name}-ts`, "Tailscale", curMode === "tailscale", !peer.tailscaleUrl, (cx) =>
                                 this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "tailscale" }, `${peer.name} 已切为 Tailscale`),
                               ),
-                              tabChip(`pm-${peer.name}-relay`, "公网中继", curMode === "relay", !(peer.relayUrl || peer.baseUrl), () =>
+                              tabChip(`pm-${peer.name}-relay`, "公网中继", curMode === "relay", !(peer.relayUrl || peer.baseUrl), (cx) =>
                                 this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "relay" }, `${peer.name} 已切为公网中继`),
                               ),
                             ]),
@@ -711,7 +721,7 @@ export default class MobileRelay extends View {
                   s?.allowMachine ? "已允许" : "已关闭",
                   Boolean(s?.allowMachine),
                   !running || this.busy,
-                  () =>
+                  (cx) =>
                     this.postAdmin(
                       cx,
                       "/api/admin/config",
@@ -760,7 +770,7 @@ export default class MobileRelay extends View {
                         "refresh-machine-code",
                         "刷新电脑配对码",
                         false,
-                        () => this.postAdmin(cx, "/api/admin/pair", { kind: "machine", label: "machine" }, "已刷新电脑配对码"),
+                        (cx) => this.postAdmin(cx, "/api/admin/pair", { kind: "machine", label: "machine" }, "已刷新电脑配对码"),
                         this.busy,
                       ),
                     ]),
@@ -780,7 +790,7 @@ export default class MobileRelay extends View {
                       "rotate-code",
                       "重置连接码",
                       false,
-                      () => this.postAdmin(cx, "/api/admin/rotate", {}, "已重置连接码并断开所有设备"),
+                      (cx) => this.postAdmin(cx, "/api/admin/rotate", {}, "已重置连接码并断开所有设备"),
                       this.busy,
                       true,
                     )
@@ -829,7 +839,7 @@ export default class MobileRelay extends View {
                           `revoke-${d.id}`,
                           "踢下线",
                           false,
-                          () => this.postAdmin(cx, `/api/admin/devices/${encodeURIComponent(d.id)}/revoke`, {}, "已移除设备"),
+                          (cx) => this.postAdmin(cx, `/api/admin/devices/${encodeURIComponent(d.id)}/revoke`, {}, "已移除设备"),
                           this.busy,
                           true,
                         ),
@@ -880,9 +890,9 @@ export default class MobileRelay extends View {
                     .gap(8)
                     .children(
                       kids([
-                        !running ? btn("svc-start", "启动服务", true, () => this.serviceAction(cx, "start"), this.busy) : null,
-                        running ? btn("svc-restart", "重启", false, () => this.serviceAction(cx, "restart"), this.busy) : null,
-                        running ? btn("svc-stop", "停止", false, () => this.serviceAction(cx, "stop"), this.busy, true) : null,
+                        !running ? btn("svc-start", "启动服务", true, (cx) => this.serviceAction(cx, "start"), this.busy) : null,
+                        running ? btn("svc-restart", "重启", false, (cx) => this.serviceAction(cx, "restart"), this.busy) : null,
+                        running ? btn("svc-stop", "停止", false, (cx) => this.serviceAction(cx, "stop"), this.busy, true) : null,
                       ]),
                     ),
                 ]),
