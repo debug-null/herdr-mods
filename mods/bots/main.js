@@ -155,6 +155,7 @@ export default class BotsShelfView extends View {
       this.spawnWrite = false;
       this.spawnAgent = "";
       this.spawnIncludeMemory = true;
+      this.spawnNotifyOwner = false;
       this.spawning = false;
       this.shown = false;
       this.spawnFocus = null;
@@ -498,6 +499,7 @@ export default class BotsShelfView extends View {
       ...(this.spawnWrite ? ["--write"] : []),
       ...(this.spawnAgent ? ["--agent", this.spawnAgent] : []),
       ...(!this.spawnIncludeMemory ? ["--no-memory"] : []),
+      ...(!this.spawnNotifyOwner ? ["--no-notify"] : []),
       "-",
     ];
     cx.spawn(async (cx) => {
@@ -961,37 +963,76 @@ export default class BotsShelfView extends View {
           .bg(t.chrome)
           .child(
             h_flex()
-              .id("spawn-mem-toggle")
-              .h(26)
-              .px(8)
               .gap(6)
               .items_center()
-              .rounded(6)
-              .cursor_pointer()
-              .border_1()
-              .border_color(this.spawnIncludeMemory ? hexWithAlpha(accent, "70") : t.border)
-              .bg(this.spawnIncludeMemory ? hexWithAlpha(accent, "14") : t.surface)
-              .text_size(11.5)
-              .text_color(this.spawnIncludeMemory ? t.foreground : t.muted)
-              .on_click((_e, cx) => {
-                this.spawnIncludeMemory = !this.spawnIncludeMemory;
-                cx.notify();
-              })
               .child(
-                div()
-                  .size(12)
-                  .flex()
+                h_flex()
+                  .id("spawn-mem-toggle")
+                  .h(26)
+                  .px(8)
+                  .gap(5)
                   .items_center()
-                  .justify_center()
-                  .rounded(3)
+                  .rounded(6)
+                  .cursor_pointer()
                   .border_1()
-                  .border_color(this.spawnIncludeMemory ? accent : t.input)
-                  .bg(this.spawnIncludeMemory ? accent : "#00000000")
-                  .when(this.spawnIncludeMemory, (el) =>
-                    el.child(svg("mods/bots/icons/check.svg").size(9).text_color("#ffffff")),
-                  ),
+                  .border_color(this.spawnIncludeMemory ? hexWithAlpha(accent, "70") : t.border)
+                  .bg(this.spawnIncludeMemory ? hexWithAlpha(accent, "14") : t.surface)
+                  .text_size(11.5)
+                  .text_color(this.spawnIncludeMemory ? t.foreground : t.muted)
+                  .on_click((_e, cx) => {
+                    this.spawnIncludeMemory = !this.spawnIncludeMemory;
+                    cx.notify();
+                  })
+                  .child(
+                    div()
+                      .size(12)
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .rounded(3)
+                      .border_1()
+                      .border_color(this.spawnIncludeMemory ? accent : t.input)
+                      .bg(this.spawnIncludeMemory ? accent : "#00000000")
+                      .when(this.spawnIncludeMemory, (el) =>
+                        el.child(svg("mods/bots/icons/check.svg").size(9).text_color("#ffffff")),
+                      ),
+                  )
+                  .child("附带记忆规则"),
               )
-              .child("附带记忆规则"),
+              .child(
+                h_flex()
+                  .id("spawn-notify-toggle")
+                  .h(26)
+                  .px(8)
+                  .gap(5)
+                  .items_center()
+                  .rounded(6)
+                  .cursor_pointer()
+                  .border_1()
+                  .border_color(this.spawnNotifyOwner ? hexWithAlpha(accent, "70") : t.border)
+                  .bg(this.spawnNotifyOwner ? hexWithAlpha(accent, "14") : t.surface)
+                  .text_size(11.5)
+                  .text_color(this.spawnNotifyOwner ? t.foreground : t.muted)
+                  .on_click((_e, cx) => {
+                    this.spawnNotifyOwner = !this.spawnNotifyOwner;
+                    cx.notify();
+                  })
+                  .child(
+                    div()
+                      .size(12)
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .rounded(3)
+                      .border_1()
+                      .border_color(this.spawnNotifyOwner ? accent : t.input)
+                      .bg(this.spawnNotifyOwner ? accent : "#00000000")
+                      .when(this.spawnNotifyOwner, (el) =>
+                        el.child(svg("mods/bots/icons/check.svg").size(9).text_color("#ffffff")),
+                      ),
+                  )
+                  .child("完成后通知"),
+              ),
           )
           .child(
             h_flex()

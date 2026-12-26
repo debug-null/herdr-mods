@@ -457,6 +457,38 @@ class CollabTests(unittest.TestCase):
         run_call2 = next(c for c in reversed(self.hc_calls) if c[0] == "run")
         self.assertNotIn("禁止自动推送代码", run_call2[-1])
 
+    def test_silent_side_task_skips_waking_owner_on_report(self):
+        self._make_bot("chief", "幕僚长")
+        self._live_home_terminal("chief", addr="t-home")
+        self.terminals["side-9"] = {
+            "address": "side-9",
+            "state": "live",
+            "status": {"state": "working"},
+            "foreground": {"argv": ["opencode"]},
+            "labels": {},
+        }
+        project = self._project_dir()
+        collab.spawn(
+            self.conn, title="安静排查", task="只读", cwd=project, owner="chief", notify_owner=False
+        )
+        run_call = next(c for c in reversed(self.hc_calls) if c[0] == "run")
+        self.assertIn("herdr.bot_silent=1", run_call)
+
+        self.hc_calls.clear()
+        os.environ["HC_TERMINAL_ID"] = "side-9"
+        self.terminals["side-9"]["labels"] = {
+            "herdr.bot_owner": "chief",
+            "herdr.bot_title": "安静排查",
+            "herdr.bot_silent": "1",
+        }
+        out = collab.report(self.conn, "查完了，一切正常")
+        self.assertIs(out["notified"], False)
+        self.assertFalse(any(c[0] == "send" for c in self.hc_calls))
+        self.assertIn(("label", "side-9", "herdr.bot_state=done"), self.hc_calls)
+        logs = extras.log_list(self.conn, "chief")
+        self.assertEqual(logs[0]["state"], "done")
+        self.assertEqual(logs[0]["summary"], "查完了，一切正常")
+
 
 if __name__ == "__main__":
     unittest.main()

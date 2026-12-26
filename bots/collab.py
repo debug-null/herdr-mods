@@ -590,6 +590,7 @@ def spawn(
     model: str | None = None,
     write: bool = False,
     include_memory: bool = True,
+    notify_owner: bool = True,
 ) -> dict[str, Any]:
     term = caller()
     bot = resolve_bot(conn, owner) if owner else calling_bot(conn, term)
@@ -630,7 +631,13 @@ def spawn(
         ),
         mcp=extras.mcp_flags(chosen, _home(bot)),
     )
-    labels = {"bot_owner": bot["id"], "bot_title": title, "space": home.get("space"), "bot_write": "1" if write else ""}
+    labels = {
+        "bot_owner": bot["id"],
+        "bot_title": title,
+        "space": home.get("space"),
+        "bot_write": "1" if write else "",
+        "bot_silent": "" if notify_owner else "1",
+    }
     made = json.loads(
         hc(
             "run", "--bg", "--json", "--outlive-parent", "--parent", home["terminal"], "--cwd", folder,
@@ -737,10 +744,12 @@ def report(
     owner = resolve_bot(conn, labels["herdr.bot_owner"])
     title = labels.get("herdr.bot_title") or "支线"
     state = "卡住了，需要处理" if blocked else "已完成"
+    silent = labels.get("herdr.bot_silent") == "1"
     extras.log_task_state(conn, term["address"], "blocked" if blocked else "done", text.strip(), options)
-    open_bot(conn, owner, task=f"【支线「{title}」{state}】{text.strip()}")
+    if not silent:
+        open_bot(conn, owner, task=f"【支线「{title}」{state}】{text.strip()}")
     set_labels(term["address"], bot_state="blocked" if blocked else "done")
-    return {"reported_to": owner["name"], "title": title}
+    return {"reported_to": owner["name"], "title": title, "notified": not silent}
 
 
 def peers(conn: sqlite3.Connection) -> list[dict[str, Any]]:

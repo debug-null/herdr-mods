@@ -584,7 +584,14 @@ export default class Spaces extends View {
 
   row(r, t) {
     const mine = this.agentsOf(r.w.id);
-    return v_flex().id(`project-${r.w.id}`).flex_none().child(this.spaceRow(r, t)).children(mine.map((a) => this.agentRow(a, t)));
+    const activeTerm = focused()?.terminal;
+    const childFocused = mine.some((a) => a.address === activeTerm);
+    return v_flex()
+      .id(`project-${r.w.id}`)
+      .flex_none()
+      .when(mine.length > 0, (el) => el.pb(4))
+      .child(this.spaceRow(r, t, childFocused))
+      .children(mine.map((a) => this.agentRow(a, t)));
   }
 
   /** Agents working in a space; bots and their side tasks have their own list (mods/bots). */
@@ -602,17 +609,36 @@ export default class Spaces extends View {
       : a.status === "blocked" || a.status === "done"
         ? div().size(7).mx(2).flex_none().rounded(4).bg(t[a.status])
         : div().size(7).mx(2).flex_none().rounded(4).border(1.5).border_color(t.dim);
-    return h_flex().id(`agent-${a.address}`).h(26).mb(2).ml(20).pl(9).pr(8).gap(8).flex_none().items_center().rounded(7).cursor_pointer()
-      .when(on, el => el.bg(t.selected))
-      .when(!on, el => el.hover(s => s.bg(t.hover)))
-      .on_click(() => run("agent.focus", { terminal: a.address }))
-      .child(mark)
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on || a.status === "working" ? t.foreground : t.muted).child(title))
-      .when(a.status === "blocked", el => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("等你处理")));
+    return div()
+      .id(`agent-rail-${a.address}`)
+      .ml(17)
+      .pl(7)
+      .pb(2)
+      .flex_none()
+      .border_l(1.5)
+      .border_color(on ? t.accent : t.border)
+      .child(
+        h_flex()
+          .id(`agent-${a.address}`)
+          .h(26)
+          .pl(8)
+          .pr(8)
+          .gap(7)
+          .flex_none()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .when(on, (el) => el.bg(t.selected))
+          .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_click(() => run("agent.focus", { terminal: a.address }))
+          .child(mark)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on || a.status === "working" ? t.foreground : t.muted).child(title))
+          .when(a.status === "blocked", (el) => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("等你处理"))),
+      );
   }
 
-  spaceRow({ w, i, g, tree }, t) {
-    const on = w.active;
+  spaceRow({ w, i, g, tree }, t, childFocused = false) {
+    const on = w.active && !childFocused;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
@@ -621,6 +647,7 @@ export default class Spaces extends View {
       .relative()
       .id(`space-${w.id}`)
       .px(8)
+      .mb(2)
       .h(rowHeight({ tree }))
       .flex_none()
       .justify_center()

@@ -392,6 +392,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             model=args.model,
             write=args.write,
             include_memory=not args.no_memory,
+            notify_owner=not args.no_notify,
         )
     )
     if rc == 0:
@@ -538,6 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sw.add_argument("--model")
     sp_sw.add_argument("--write", action="store_true", help="允许修改代码（默认只读）")
     sp_sw.add_argument("--no-memory", action="store_true", help="不附带该 Bot 的 MEMORY.md 规则与偏好")
+    sp_sw.add_argument("--no-notify", action="store_true", help="完成后仅记录结果，不唤醒主 Bot")
     sp_sw.add_argument("text", help="完整任务；- 表示从 stdin 读")
     sp_sw.set_defaults(func=cmd_spawn)
 
