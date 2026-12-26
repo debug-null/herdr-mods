@@ -254,8 +254,8 @@ export default class MemoryPanel extends View {
           const pins = c.pins || [];
           return cardBox(
             [
-              h_flex().w_full().items_center().justify_between().gap(6).children([
-                h_flex().gap(6).items_center().min_w(0).children([
+              h_flex().w_full().items_center().justify_between().gap(6).children(kids([
+                h_flex().gap(6).items_center().min_w(0).children(kids([
                   div().text_size(12.5).font_semibold().text_color(t.foreground).truncate().child(c.label || c.project),
                   isCur
                     ? div()
@@ -269,7 +269,7 @@ export default class MemoryPanel extends View {
                         .text_color(t.accent)
                         .child("当前项目")
                     : null,
-                ]),
+                ])),
                 prop
                   ? div()
                       .px(6)
@@ -283,7 +283,7 @@ export default class MemoryPanel extends View {
                       .text_color(t.working)
                       .child("待确认提议")
                   : null,
-              ]),
+              ])),
               c.brief ? div().text_size(11.5).text_color(t.muted).child(`定位：${c.brief}`) : null,
               c.focus ? div().text_size(11.5).text_color(t.foreground).child(`主线：${c.focus}`) : null,
               div().text_size(9.5).text_color(t.dim).child(c.project),

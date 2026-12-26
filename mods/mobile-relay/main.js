@@ -391,12 +391,12 @@ export default class MobileRelay extends View {
           h_flex()
             .gap(6)
             .children([
-              tabChip("mode-relay", "公网中继", this.pairMode === "relay", !invite?.relayPairUrl, () => {
+              tabChip("mode-relay", "公网中继", this.pairMode === "relay", !invite?.relayPairUrl, (cx) => {
                 this.pairMode = "relay";
                 this.pairModePinned = true;
                 cx.notify();
               }),
-              tabChip("mode-lan", "局域网直连", this.pairMode === "lan", !invite?.lanPairUrl, () => {
+              tabChip("mode-lan", "局域网直连", this.pairMode === "lan", !invite?.lanPairUrl, (cx) => {
                 this.pairMode = "lan";
                 this.pairModePinned = true;
                 cx.notify();
