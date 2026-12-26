@@ -70,6 +70,7 @@ export default class MobileRelay extends View {
     this.probingPeer = "";
     this.error = "";
     this.notice = "";
+    this.noticeTone = "info";
     this.pairMode = "relay"; // relay | lan
     this.pairModePinned = false;
     this.lanDraft = false;
@@ -158,6 +159,7 @@ export default class MobileRelay extends View {
     if (this.busy) return;
     this.busy = true;
     this.notice = "";
+    this.noticeTone = "info";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -183,11 +185,13 @@ export default class MobileRelay extends View {
         }
         if (successMsg) {
           this.notice = successMsg;
+          this.noticeTone = "info";
           notify({ title: successMsg, body: "", level: "info" });
         }
       } catch (e) {
         const msg = String(e?.message ?? e);
         this.notice = `操作失败：${msg}`;
+        this.noticeTone = "error";
         notify({ title: "操作失败", body: msg, level: "error" });
       } finally {
         this.busy = false;
@@ -212,7 +216,10 @@ export default class MobileRelay extends View {
         const best = recMap[data.recommended] || "无可用通路";
         notify({ title: `${name} 测速完成`, body: `推荐通道：${best}`, level: "info" });
       } catch (e) {
-        notify({ title: "测速失败", body: String(e?.message ?? e), level: "error" });
+        const msg = String(e?.message ?? e);
+        this.notice = `测速失败：${msg}`;
+        this.noticeTone = "error";
+        notify({ title: "测速失败", body: msg, level: "error" });
       } finally {
         this.probingPeer = "";
         cx.notify();
@@ -224,6 +231,7 @@ export default class MobileRelay extends View {
     if (this.busy) return;
     this.busy = true;
     this.notice = action === "stop" ? "正在停止服务…" : "正在启动服务…";
+    this.noticeTone = "info";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -232,11 +240,13 @@ export default class MobileRelay extends View {
         if (r.code !== 0) {
           const msg = String(r.stderr || r.stdout || "").trim() || `退出码 ${r.code}`;
           this.notice = `服务操作失败：${msg.split("\n").slice(-3).join(" | ")}`;
+          this.noticeTone = "error";
           notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
           return;
         }
         await cx.sleep(800);
         this.notice = "";
+        this.noticeTone = "info";
         this.refresh(cx);
       } catch (e) {
         const raw = String(e?.message ?? e);
@@ -245,6 +255,7 @@ export default class MobileRelay extends View {
           : "";
         const msg = `${raw}${hint}`;
         this.notice = `服务操作失败：${msg}`;
+        this.noticeTone = "error";
         notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
       } finally {
         this.busy = false;
@@ -659,14 +670,27 @@ export default class MobileRelay extends View {
                                   probeRows.map((row) =>
                                     div()
                                       .text_size(10)
-                                      .text_color(row.ok ? (row.transport === rec ? t.done : t.muted) : t.dim)
+                                      .text_color(row.ok ? (row.transport === rec ? t.done : t.muted) : t.blocked)
                                       .child(
                                         `${labelMap[row.transport] || row.transport}: ${
-                                          row.ok ? `${row.rttMs}ms${row.transport === rec ? " ★" : ""}` : "不可达"
+                                          row.ok ? `${row.rttMs}ms${row.transport === rec ? " ★" : ""}` : row.error || "不可达"
                                         }`,
                                       ),
                                   ),
                                 )
+                            : null,
+                          peer.lastError
+                            ? div()
+                                .w_full()
+                                .px(8)
+                                .py(5)
+                                .rounded(6)
+                                .bg(withAlpha(t.blocked, "14"))
+                                .border_1()
+                                .border_color(withAlpha(t.blocked, "44"))
+                                .text_size(10)
+                                .text_color(t.blocked)
+                                .child(`最近异常（${relTime(peer.lastErrorAt)}）：${peer.lastError}`)
                             : null,
                         ]),
                       );
@@ -866,9 +890,33 @@ export default class MobileRelay extends View {
                 .text_size(11.5)
                 .text_color(t.muted)
                 .child("基于 Alma Relay Protocol 3 反向隧道，无需 cloudflared 或 VPN。手机端支持 Bots、审批卡片、支线与实时终端。"),
-              this.notice ? div().text_size(11).text_color(t.accent).child(this.notice) : null,
+              this.notice
+                ? this.noticeTone === "error"
+                  ? div()
+                      .w_full()
+                      .px(10)
+                      .py(7)
+                      .rounded(7)
+                      .bg(withAlpha(t.blocked, "14"))
+                      .border_1()
+                      .border_color(withAlpha(t.blocked, "44"))
+                      .text_size(11)
+                      .text_color(t.blocked)
+                      .child(this.notice)
+                  : div().text_size(11).text_color(t.accent).child(this.notice)
+                : null,
               !running && this.error
-                ? div().text_size(10.5).text_color(t.dim).child(`本机桥接未响应（:8379）：${this.error}`)
+                ? div()
+                    .w_full()
+                    .px(10)
+                    .py(7)
+                    .rounded(7)
+                    .bg(withAlpha(t.blocked, "12"))
+                    .border_1()
+                    .border_color(withAlpha(t.blocked, "40"))
+                    .text_size(10.5)
+                    .text_color(t.blocked)
+                    .child(`本机桥接未响应（:8379）：${this.error}`)
                 : null,
               h_flex()
                 .w_full()

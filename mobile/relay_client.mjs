@@ -181,6 +181,7 @@ export class AlmaRelayClient extends EventEmitter {
     // CRITICAL for Node 24 global WebSocket (defaults to "blob").
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    let lastWsErr = "";
 
     ws.addEventListener("open", () => {
       if (gen !== this.generation || this.ws !== ws) return;
@@ -244,11 +245,13 @@ export class AlmaRelayClient extends EventEmitter {
       }
 
       this.armGraceTimer();
-      this.scheduleReconnect(reason || `连接中断 (${code})`);
+      const detail = reason || lastWsErr;
+      this.scheduleReconnect(detail ? `连接中断 (${code}): ${detail}` : `连接中断 (${code})`);
     });
 
-    ws.addEventListener("error", () => {
-      // Close event always follows and drives status/reconnect.
+    ws.addEventListener("error", (event) => {
+      const err = event?.error;
+      lastWsErr = String(err?.cause?.code || err?.code || err?.message || event?.message || "").trim();
     });
   }
 

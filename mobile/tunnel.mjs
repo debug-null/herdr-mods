@@ -319,11 +319,18 @@ export function listSavedPeers(peersPath) {
     lastTransport: p.lastTransport || "",
     lastRttMs: Number.isFinite(p.lastRttMs) ? p.lastRttMs : null,
     lastConnectedAt: p.lastConnectedAt || 0,
+    lastError: p.lastError || "",
+    lastErrorAt: p.lastErrorAt || 0,
     lastProbe: p.lastProbe || null,
     hostName: p.hostName,
     deviceId: p.deviceId,
     addedAt: p.addedAt,
   }));
+}
+
+function extractWsError(event) {
+  const err = event?.error;
+  return String(err?.cause?.code || err?.code || err?.message || event?.message || "").trim();
 }
 
 function connectCandidate({
@@ -334,6 +341,7 @@ function connectCandidate({
   stdout,
   stderr,
   onPeerUpdate,
+  onTunnelError = () => {},
   bufferedStdin,
   isStdinEnded,
   pingIntervalMs,
@@ -344,7 +352,9 @@ function connectCandidate({
   return new Promise((resolve, reject) => {
     let settled = false;
     let ready = false;
+    let gotExit = false;
     let exitCode = 0;
+    let lastWsErr = "";
     let pingTimer = null;
     let pongTimer = null;
 
@@ -387,8 +397,10 @@ function connectCandidate({
           pongTimer = setTimeout(() => {
             pongTimer = null;
             if (settled || !ready) return;
+            const reason = `${candidate.transport} 心跳超时（${Math.round(pongTimeoutMs / 1000)}s 无响应）`;
+            onTunnelError(reason);
             stderr.write(`herdr-mobile tunnel: heartbeat timeout (${candidate.transport})\n`);
-            finish(1, new Error("隧道心跳超时"));
+            finish(1, new Error(reason));
           }, pongTimeoutMs);
           pongTimer.unref?.();
         }
@@ -484,6 +496,7 @@ function connectCandidate({
           stderr.write(`herdr-mobile tunnel: ${err.message}\n`);
           finish(1, err);
         } else if (msg.type === "exit") {
+          gotExit = true;
           exitCode = Number.isInteger(msg.code) ? msg.code : 0;
         }
         return;
@@ -498,12 +511,24 @@ function connectCandidate({
 
     ws.addEventListener("close", (event) => {
       clearTimeout(authTimer);
+      const code = event?.code || 1006;
+      const detail = String(event?.reason || lastWsErr || "").trim();
       if (!ready) {
-        const msg = event?.reason || `连接中断 (${event?.code || 1006})`;
+        const msg = detail
+          ? `${candidate.transport} 连接失败 (${code}): ${detail}`
+          : `${candidate.transport} 连接中断 (${code})`;
         const err = new Error(msg);
-        if (event?.code === 4403 || event?.code === 4401) err.noFallback = true;
+        if (code === 4403 || code === 4401) err.noFallback = true;
         finish(1, err);
         return;
+      }
+      if (!gotExit && code !== 1000) {
+        const msg = detail
+          ? `${candidate.transport} 连接中断 (${code}): ${detail}`
+          : `${candidate.transport} 连接中断 (${code})`;
+        onTunnelError(msg);
+        stderr.write(`herdr-mobile tunnel: ${msg}\n`);
+        if (exitCode === 0) exitCode = 1;
       }
       if (stdout === process.stdout) {
         setTimeout(() => finish(exitCode), 10);
@@ -512,8 +537,8 @@ function connectCandidate({
       }
     });
 
-    ws.addEventListener("error", () => {
-      // Close event handles teardown & fallback.
+    ws.addEventListener("error", (event) => {
+      lastWsErr = extractWsError(event);
     });
   });
 }
@@ -540,6 +565,7 @@ export async function runTunnel({
   const relayTarget = peer.relayUrl || (peer.baseUrl && peer.baseUrl.includes("/c/") ? peer.baseUrl : peer.baseUrl);
   const candidates = [];
   const seen = new Set();
+  const failures = [];
 
   const pushUnique = (transport, url, rttMs = null) => {
     const clean = String(url || "").trim().replace(/\/+$/, "");
@@ -592,6 +618,9 @@ export async function runTunnel({
     }
 
     const directResults = await Promise.all(directTasks);
+    for (const r of directResults) {
+      if (!r.ok) failures.push(`${r.transport}: ${r.error || "不可达"}`);
+    }
     const reachable = directResults
       .filter((r) => r.ok)
       .sort((a, b) => (a.rttMs ?? Infinity) - (b.rttMs ?? Infinity));
@@ -617,6 +646,16 @@ export async function runTunnel({
   stdin.on("data", onEarlyData);
   stdin.on("end", onEarlyEnd);
 
+  const savePeerError = (errMsg) => {
+    peer.lastError = String(errMsg || "").slice(0, 240);
+    peer.lastErrorAt = Date.now();
+    try {
+      savePeer(peer, peersPath);
+    } catch {
+      // Never fail teardown if peers.json cannot be written.
+    }
+  };
+
   const onPeerUpdate = (msg, transport, rttMs) => {
     const nextLan = typeof msg.lanUrl === "string" ? msg.lanUrl.trim().replace(/\/+$/, "") : peer.lanUrl || "";
     const nextTs =
@@ -636,6 +675,8 @@ export async function runTunnel({
     peer.lastTransport = transport;
     peer.lastRttMs = rttMs;
     peer.lastConnectedAt = Date.now();
+    peer.lastError = "";
+    peer.lastErrorAt = 0;
     if (nextRelay) peer.baseUrl = nextRelay;
 
     try {
@@ -659,6 +700,7 @@ export async function runTunnel({
         stdout,
         stderr,
         onPeerUpdate,
+        onTunnelError: savePeerError,
         bufferedStdin,
         isStdinEnded,
         pingIntervalMs,
@@ -666,12 +708,18 @@ export async function runTunnel({
       });
     } catch (err) {
       lastErr = err;
+      const errText = String(err?.message || err);
+      failures.push(errText.startsWith(`${candidate.transport}:`) ? errText : `${candidate.transport}: ${errText}`);
       if (err?.noFallback || err?.fatal || i === candidates.length - 1) {
-        throw err;
+        const summary = failures.length > 1 ? failures.join("；") : errText;
+        savePeerError(summary);
+        throw new Error(summary);
       }
       stdin.on("data", onEarlyData);
       stdin.on("end", onEarlyEnd);
     }
   }
-  throw lastErr || new Error("没有可用的连接地址");
+  const summary = failures.length > 0 ? failures.join("；") : lastErr?.message || "没有可用的连接地址";
+  savePeerError(summary);
+  throw new Error(summary);
 }

@@ -13,6 +13,8 @@ const state = {
   pairing: false,
   pairError: "",
   wsStatus: "connecting", // connecting | ok | warn
+  wsError: "",
+  wsReconnectAttempt: 0,
   nav: "workspace", // desktop: workspace | inbox | activity
   mobileTab: "inbox", // mobile: inbox | bots | terms | activity
   eventFilter: "all", // all | urgent | sched
@@ -390,6 +392,19 @@ function sendWatch(addr) {
   else ws.send(JSON.stringify({ type: "unwatch" }));
 }
 
+function describeWsClose(code, reason) {
+  const cleanReason = String(reason || "").trim();
+  const baseMap = {
+    1006: "网络连接中断",
+    1011: "主机内部错误",
+    1012: "主机服务离线或正在重启",
+    4401: "设备授权已失效",
+    4403: "设备已被移除",
+  };
+  const label = baseMap[code] || `连接关闭 (${code || 1006})`;
+  return cleanReason ? `${label}：${cleanReason}` : label;
+}
+
 function connectWs() {
   if (!state.token) return;
   disconnectWs();
@@ -414,6 +429,8 @@ function connectWs() {
     }
     if (msg.type === "authed") {
       reconnectAttempt = 0;
+      state.wsReconnectAttempt = 0;
+      state.wsError = "";
       state.wsStatus = "ok";
       if (msg.hostName) state.hostName = msg.hostName;
       if (typeof msg.lanUrl === "string") state.lanUrl = msg.lanUrl;
@@ -461,6 +478,8 @@ function connectWs() {
       return;
     }
     state.wsStatus = "warn";
+    state.wsError = describeWsClose(ev.code, ev.reason);
+    state.wsReconnectAttempt = reconnectAttempt + 1;
     renderHeaderStatus();
     const delay = Math.min(8000, 1500 * 2 ** Math.min(reconnectAttempt, 3));
     reconnectAttempt++;
@@ -486,6 +505,14 @@ function connPillCls() {
   return "border-amber-400/25 bg-amber-500/10 text-amber-300";
 }
 
+function renderConnBannerHtml() {
+  if (state.wsStatus !== "warn" || !state.wsError) return "";
+  return `<div class="shrink-0 flex items-center justify-between gap-3 px-3.5 py-2 bg-red-500/12 border-b border-red-400/25 text-[12px] text-red-200">
+    <div class="min-w-0 truncate">连接已中断：${escapeHtml(state.wsError)}${state.wsReconnectAttempt ? `（第 ${state.wsReconnectAttempt} 次重连中…）` : ""}</div>
+    <button data-reconnect-now="1" class="shrink-0 h-6 px-2.5 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-400/35 text-[11px] font-medium text-red-100 cursor-pointer transition-colors duration-150">立即重连</button>
+  </div>`;
+}
+
 function renderHeaderStatus() {
   document.querySelectorAll("[data-conn-pill]").forEach((pill) => {
     pill.className = `inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full border text-[11px] font-medium shrink-0 transition-colors duration-150 ${connPillCls()}`;
@@ -493,7 +520,16 @@ function renderHeaderStatus() {
   });
   document.querySelectorAll("[data-conn-dot]").forEach((dot) => {
     dot.className = `w-2 h-2 rounded-full ${connDotCls()}`;
-    dot.title = connLabel();
+    dot.title = state.wsError ? `${connLabel()}：${state.wsError}` : connLabel();
+  });
+  document.querySelectorAll("[data-conn-banner]").forEach((el) => {
+    el.innerHTML = renderConnBannerHtml();
+    el.querySelectorAll("[data-reconnect-now]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        reconnectAttempt = 0;
+        connectWs();
+      });
+    });
   });
 }
 
@@ -1264,6 +1300,11 @@ function renderSettingsSheet() {
             <dt class="text-slate-400">实时状态</dt>
             <dd class="inline-flex items-center gap-1.5 text-slate-200"><span class="w-2 h-2 rounded-full ${connDotCls()}"></span>${escapeHtml(connLabel())}</dd>
           </div>
+          ${
+            state.wsError
+              ? `<div class="px-3.5 py-2.5 bg-red-500/[0.08] text-[12px] text-red-200 break-words">异常原因：${escapeHtml(state.wsError)}</div>`
+              : ""
+          }
         </dl>
         <div class="space-y-2">
           ${
@@ -1411,6 +1452,7 @@ function renderDesktopShell() {
       }
 
       <main class="flex-1 min-w-0 flex flex-col min-h-0 bg-[#090A0E]">
+        <div data-conn-banner="1">${renderConnBannerHtml()}</div>
         ${mainContent}
       </main>
 
@@ -1458,6 +1500,7 @@ function renderMobileShell() {
         </span>
         <button id="btn-settings" aria-label="设置" class="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/[0.05] text-slate-300 active:bg-white/[0.1] shrink-0">${ICONS.settings}</button>
       </header>
+      <div data-conn-banner="1">${renderConnBannerHtml()}</div>
       <main id="main-scroll" class="flex-1 min-h-0 overflow-y-auto thin-scroll">
         ${tabHtml}
       </main>
@@ -1534,6 +1577,12 @@ function bindCommonEvents() {
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     state.showSettings = true;
     render();
+  });
+  document.querySelectorAll("[data-reconnect-now]").forEach((el) => {
+    el.addEventListener("click", () => {
+      reconnectAttempt = 0;
+      connectWs();
+    });
   });
   document.getElementById("btn-refresh-inline")?.addEventListener("click", () => {
     if (ws && ws.readyState === WebSocket.OPEN) {

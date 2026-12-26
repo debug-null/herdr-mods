@@ -463,7 +463,11 @@ test("runTunnel prefers direct LAN when reachable and falls back to Relay otherw
           stdout: new PassThrough(),
           stderr: new PassThrough(),
         }),
+      /lan 连接中断/i,
     );
+    const failedLanPeer = getPeer("lan-peer", peersPath);
+    assert.ok(failedLanPeer.lastError && failedLanPeer.lastError.includes("lan"), "dead lan failure should persist lastError");
+    assert.ok(failedLanPeer.lastErrorAt > 0);
 
     // 6. Admin peer mode & probe endpoints reject relay callers with 403
     const modeThroughRelay = await fetch(`${peer.relayUrl}/api/admin/peers/lan-peer/mode`, {
@@ -612,6 +616,25 @@ test("/ws/core heartbeat keeps healthy tunnels alive, fails fast on blackhole, a
     );
     assert.ok(Date.now() - t0 < 1000, "Blackhole heartbeat timeout should fail fast");
     assert.ok(Buffer.concat(bhErrChunks).toString("utf8").includes("heartbeat timeout"));
+    const failedBhPeer = getPeer("bh-peer", peersPath);
+    assert.ok(failedBhPeer.lastError && failedBhPeer.lastError.includes("心跳超时"), "heartbeat timeout should persist lastError");
+    assert.ok(failedBhPeer.lastErrorAt > 0);
+
+    // Recovering on healthy endpoint clears persisted lastError
+    savePeer({ ...failedBhPeer, name: "bh-recover", lanUrl: localBase, baseUrl: localBase, nodeId: "" }, peersPath);
+    const stdinRec = new PassThrough();
+    const recDone = runTunnel({
+      peerName: "bh-recover",
+      peersPath,
+      pingIntervalMs: 50,
+      pongTimeoutMs: 150,
+      stdin: stdinRec,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    stdinRec.end();
+    assert.equal(await recDone, 0);
+    assert.equal(getPeer("bh-recover", peersPath).lastError, "", "successful tunnel should clear lastError");
 
     // 3. Silent authenticated client is torn down by server idle watchdog and child process exits
     const silentWs = new WebSocket(coreWsUrl(localBase));
