@@ -27,12 +27,6 @@ const ACTIONS_STORE = "actions.items";
 const SUMMARY_SHARED_KEY = "files-scm.summary";
 const TARGET_SUBTAB_KEY = "files-scm.targetSubtab";
 
-const MORE_PANELS = [
-  { id: "web", label: "网页", desc: "网页预览与 Agent 联动", icon: "mods/web/globe.svg" },
-  { id: "actions", label: "动作", desc: "管理项目快捷命令", icon: "mods/workspace-chrome/terminal.svg" },
-  { id: "images", label: "图片批注", desc: "截图插针批注发给 Agent", icon: "mods/image-annotate/icons/image.svg" },
-];
-
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -106,8 +100,6 @@ export default class Tabs extends View {
     const myProps = p || props() || {};
     this.moreMenu = Boolean(myProps.moreMenu);
     if (this.moreMenu) {
-      this.activePanel = myProps.activePanel ?? null;
-      this.availableIds = Array.isArray(myProps.availableIds) ? myProps.availableIds : MORE_PANELS.map((x) => x.id);
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
@@ -136,7 +128,6 @@ export default class Tabs extends View {
 
   // Remember the active side panel per space and migrate legacy "changes" -> "files" (changes subtab)
   syncPanel(space, panel, body, enabled) {
-    if (shared("bots.ui")?.active) return;
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
     if (space.id !== this.space) {
@@ -178,79 +169,53 @@ export default class Tabs extends View {
   }
 
   renderMoreMenu(t) {
-    const items = MORE_PANELS.filter((m) => this.availableIds.includes(m.id));
+    const items = [
+      ["在编辑器中打开", "", () => openOverlay({ mod: "open-in-editor", kind: "dialog", width: 320, height: 380, frame: "none" })],
+      ["指令库", "⌘⇧Y", () => run("status-pro.prompts")],
+      ["模型路由", "", () => {
+        run("layout.select", { stack: "panel-body", child: "routing" });
+        run("layout.show", { id: "panel" });
+      }],
+      null,
+      ["专注计时", "", () => run("status-pro.timer")],
+      ["外观主题", "", () => run("status-pro.theme")],
+      ["快捷键", "⌘⇧/", () => run("status-pro.keybinds")],
+      ["命令面板", "⌘⇧P", () => run("app.palette")],
+      ["添加电脑", "", () => run("mod.open", { name: "machine-add" })],
+    ];
     return v_flex()
-      .id("more-panels-popup")
+      .id("more-menu")
       .size_full()
-      .p(8)
-      .gap(4)
-      .rounded(10)
+      .p(5)
       .bg(t.popover)
-      .border_1()
-      .border_color(t.border)
       .text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape") {
-          cx.stop_propagation();
-          closeOverlay(props().overlay);
-        }
+        if (e.key !== "escape") return;
+        cx.stop_propagation();
+        closeOverlay(props().overlay);
       })
-      .child(
-        div()
-          .px(8)
-          .pt(2)
-          .pb(4)
-          .text_size(11)
-          .font_semibold()
-          .text_color(t.dim)
-          .child("更多面板")
-      )
       .children(
-        items.map((m) => {
-          const active = this.activePanel === m.id;
-          return h_flex()
-            .id(`more-item-${m.id}`)
-            .h(40)
-            .px(8)
-            .gap(9)
-            .items_center()
-            .rounded(7)
-            .cursor_pointer()
-            .when(active, (e) => e.bg(t.selected).border_1().border_color(t.border))
-            .when(!active, (e) => e.hover((s) => s.bg(t.hover)))
-            .on_click(() => {
-              if (active) {
-                run("layout.hide", { id: "panel" });
-              } else {
-                run("layout.select", { stack: "panel-body", child: m.id });
-                run("layout.show", { id: "panel" });
-              }
-              closeOverlay(props().overlay);
-            })
-            .children([
-              div()
-                .size(26)
+        items.map((it, i) =>
+          it
+            ? h_flex()
+                .id(`more-${i}`)
+                .h(29)
+                .px(10)
                 .flex_none()
-                .flex()
                 .items_center()
-                .justify_center()
                 .rounded(6)
-                .bg(active ? t.surface : t.raised)
-                .border_1()
-                .border_color(t.border)
-                .child(svg(m.icon).size(13.5).text_color(active ? t.accent : t.muted)),
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(1)
-                .children([
-                  div().text_size(12.5).font_medium().text_color(t.foreground).truncate().child(m.label),
-                  div().text_size(10.5).text_color(t.dim).truncate().child(m.desc),
-                ]),
-              ...(active ? [svg("mods/workspace-chrome/check.svg").size(13).flex_none().text_color(t.accent)] : []),
-            ]);
-        })
+                .text_size(12.5)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click(() => {
+                  closeOverlay(props().overlay);
+                  it[2]();
+                })
+                .child(div().flex_1().child(it[0]))
+                .child(div().text_size(11.5).text_color(t.dim).child(it[1]))
+            : div().h(1).my(4).mx(6).flex_none().bg(t.border),
+        ),
       );
   }
 
@@ -270,9 +235,6 @@ export default class Tabs extends View {
     const pinnedActions = rawActions
       .filter((it) => it?.pinned && (!it.cwd || sameDirOrChild(cwd, it.cwd)))
       .sort((a, b) => (b.at || 0) - (a.at || 0));
-    const maxInline = this.barWidth >= 1220 ? 3 : this.barWidth >= 980 ? 2 : this.barWidth >= 820 ? 1 : 0;
-    const inlineActions = pinnedActions.slice(0, maxInline);
-    const overflowCount = Math.max(0, pinnedActions.length - inlineActions.length);
 
     // Git change badge for the merged Files button (strictly matched by cwd + machine)
     const summary = shared(SUMMARY_SHARED_KEY);
@@ -371,57 +333,14 @@ export default class Tabs extends View {
     const activePanelId = panel && !panel.hidden ? body?.active ?? null : null;
 
     const basePanels = (shared("workspace.panels") ?? ["files"]).filter((p) => p !== "changes" && p !== "skills");
-    const enabled = [...new Set([...basePanels, "files", "routing", "history", "web", "actions", "images"])];
+    const enabled = [...new Set([...basePanels, "files", "routing", "history", "web", "actions", "images", "bot-inspector"])];
     if (!checking()) this.syncPanel(space, panel, body, enabled);
 
-    const availableMore = MORE_PANELS.filter((m) => enabled.includes(m.id) && Boolean(find(root, m.id)));
-    const activeMore = availableMore.find((m) => m.id === activePanelId) ?? null;
-
-    const panelButton = (id, label, icon, badge = 0) => {
-      const on = activePanelId === id;
-      return h_flex()
-        .id(`panel-${id}`)
-        .h(26)
-        .px(8)
-        .gap(5)
-        .flex_none()
-        .items_center()
-        .rounded(6)
-        .border_1()
-        .border_color(on ? t.border : t.chrome)
-        .text_size(12)
-        .bg(on ? t.selected : t.chrome)
-        .text_color(on ? t.foreground : t.muted)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_mouse_down("left", stop)
-        .on_click(() => {
-          if (on) run("layout.hide", { id: "panel" });
-          else {
-            run("layout.select", { stack: "panel-body", child: id });
-            run("layout.show", { id: "panel" });
-          }
-        })
-        .child(svg(icon).size(13.5))
-        .child(label)
-        .when(badge > 0, (el) =>
-          el.child(
-            div()
-              .px(5)
-              .h(15)
-              .flex()
-              .items_center()
-              .rounded(8)
-              .bg(on ? t.surface : t.raised)
-              .border_1()
-              .border_color(t.border)
-              .text_size(10)
-              .font_semibold()
-              .text_color(t.blocked)
-              .child(badge > 99 ? "99+" : String(badge))
-          )
-        );
-    };
+    // The project panels' own tabs make no sense over a bot's panel.
+    const tabsNode = find(root, "panel-tabs");
+    if (!checking() && tabsNode && Boolean(tabsNode.hidden) !== (body?.active === "bot-inspector")) {
+      run(body?.active === "bot-inspector" ? "layout.hide" : "layout.show", { id: "panel-tabs" });
+    }
 
     return h_flex()
       .id("tabs-root")
@@ -458,159 +377,43 @@ export default class Tabs extends View {
           .children(shown.map(item))
       )
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
-      // Pinned quick actions
-      .when(inlineActions.length > 0 || overflowCount > 0, (el) =>
+      .when(pinnedActions.length > 0, (el) =>
         el.child(
-          h_flex()
-            .flex_none()
-            .pl(4)
-            .pr(2)
-            .gap(4)
-            .items_center()
-            .children([
-              div().w(1).h(14).bg(t.border).mr(2),
-              ...inlineActions.map((act) =>
-                h_flex()
-                  .id(`qact-${act.id}`)
-                  .h(25)
-                  .px(8)
-                  .gap(4)
-                  .flex_none()
-                  .items_center()
-                  .rounded(6)
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .cursor_pointer()
-                  .tooltip(`一键运行：${act.command}`)
-                  .hover((s) => s.bg(t.hover).border_color(t.accent))
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    runQuickAction(act, cwd);
-                  })
-                  .children([
-                    svg("mods/actions/icons/play.svg").size(10.5).flex_none().text_color(t.accent),
-                    div().max_w(88).truncate().child(act.title),
-                  ])
-              ),
-              ...(overflowCount > 0
-                ? [
-                    h_flex()
-                      .id("qact-more")
-                      .h(25)
-                      .px(7)
-                      .gap(3)
-                      .flex_none()
-                      .items_center()
-                      .rounded(6)
-                      .bg(t.surface)
-                      .border_1()
-                      .border_color(t.border)
-                      .text_size(11)
-                      .text_color(t.muted)
-                      .cursor_pointer()
-                      .tooltip("展开更多快捷动作")
-                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                      .on_mouse_down("left", stop)
-                      .on_click(() =>
-                        openOverlay({
-                          mod: "actions",
-                          kind: "popup",
-                          width: 280,
-                          height: 320,
-                          props: { quickMenu: true },
-                        })
-                      )
-                      .children([
-                        svg("mods/actions/icons/play.svg").size(10).flex_none().text_color(t.accent),
-                        inlineActions.length === 0 ? `快捷 (${overflowCount})` : `+${overflowCount}`,
-                      ]),
-                  ]
-                : []),
-            ])
-        )
+          button("run-pinned", svg("mods/actions/icons/play.svg").size(12), () =>
+            pinnedActions.length === 1
+              ? runQuickAction(pinnedActions[0], cwd)
+              : openOverlay({ mod: "actions", kind: "popup", width: 280, height: 320, props: { quickMenu: true } }),
+          ).tooltip(pinnedActions.length === 1 ? `运行 ${pinnedActions[0].title}` : "运行快捷动作"),
+        ),
       )
-      .child(div().w(1).h(14).bg(t.border).mx(3))
+      .child(
+        button("more", svg("mods/files-md/ellipsis.svg").size(14), () =>
+          openOverlay({ mod: "tabs-history", kind: "popup", width: 220, height: 8 * 30 + 22, props: { moreMenu: true } }),
+        ).tooltip("更多"),
+      )
       .child(
         h_flex()
-          .id("open-in-editor")
+          .id("panel-toggle")
           .h(26)
-          .px(8)
+          .px(6)
           .gap(5)
           .flex_none()
           .items_center()
           .rounded(6)
-          .text_size(12)
-          .bg(t.chrome)
-          .text_color(t.muted)
           .cursor_pointer()
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(activePanelId ? "收起右侧面板" : "打开右侧面板")
+          .when(Boolean(activePanelId), (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(!activePanelId, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
           .on_mouse_down("left", stop)
-          .on_click(() =>
-            openOverlay({
-              mod: "open-in-editor",
-              kind: "popup",
-              width: 320,
-              height: 380,
-              frame: "none",
-            }),
-          )
-          .child(svg("icons/command-code.svg").size(13.5))
-          .child("编辑器")
-      )
-      .when(enabled.includes("files") && Boolean(find(root, "files")), (el) =>
-        el.child(panelButton("files", "文件", "mods/files-md/file.svg", changeCount))
-      )
-      .when(enabled.includes("history") && Boolean(find(root, "history")), (el) =>
-        el.child(panelButton("history", "历史", "mods/history/history.svg"))
-      )
-      .when(enabled.includes("routing") && Boolean(find(root, "routing")), (el) =>
-        el.child(panelButton("routing", "Routing", "mods/routing/icons/routing.svg"))
-      )
-      .when(availableMore.length > 0, (el) =>
-        el.child(
-          h_flex()
-            .id("panel-more")
-            .h(26)
-            .px(activeMore ? 8 : 7)
-            .gap(4)
-            .flex_none()
-            .items_center()
-            .rounded(6)
-            .border_1()
-            .border_color(activeMore ? t.border : t.chrome)
-            .bg(activeMore ? t.selected : t.chrome)
-            .text_color(activeMore ? t.foreground : t.muted)
-            .text_size(12)
-            .cursor_pointer()
-            .tooltip(activeMore ? `当前面板：${activeMore.label} · 点击切换更多面板` : "更多面板（网页 / 动作 / 图片批注）")
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_mouse_down("left", stop)
-            .on_click(() =>
-              openOverlay({
-                mod: "tabs-history",
-                kind: "popup",
-                width: 228,
-                height: 48 + availableMore.length * 46,
-                props: {
-                  moreMenu: true,
-                  activePanel: activePanelId,
-                  availableIds: availableMore.map((m) => m.id),
-                },
-              })
-            )
-            .when(Boolean(activeMore), (e) =>
-              e
-                .child(svg(activeMore.icon).size(13))
-                .child(activeMore.label)
-                .child(svg("mods/workspace-chrome/chevron-down.svg").size(11).text_color(t.dim))
-            )
-            .when(!activeMore, (e) => e.child(svg("mods/files-md/ellipsis.svg").size(14)))
-        )
+          .on_click(() => {
+            if (activePanelId) return run("layout.hide", { id: "panel" });
+            const isBot = Object.values(shared("bots.spaces") ?? {}).includes(space?.id);
+            const last = body?.active === "bot-inspector" ? "files" : body?.active ?? "files";
+            run("layout.select", { stack: "panel-body", child: isBot ? "bot-inspector" : last });
+            run("layout.show", { id: "panel" });
+          })
+          .child(svg("mods/bots/icons/panel-right.svg").size(14))
+          .when(!activePanelId && changeCount > 0, (el) => el.child(div().text_size(11).text_color(t.muted).child(String(changeCount)))),
       )
       .when(w?.buttons, (el) =>
         el

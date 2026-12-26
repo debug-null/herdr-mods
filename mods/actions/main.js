@@ -7,11 +7,13 @@ import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui
 import {
   appHome,
   checking,
+  closeOverlay,
   exec,
   focused,
   hc,
   notify,
   panes,
+  props,
   readTextFile,
   run,
   settings,
@@ -119,7 +121,9 @@ function parseJustTargets(text) {
 }
 
 export default class Actions extends View {
-  init(_props, cx) {
+  init(p, cx) {
+    const myProps = p || props() || {};
+    this.isQuickMenu = Boolean(myProps.quickMenu);
     this.items = loadShared() ?? [];
     this.draft = null;
     this.titleInput = null;
@@ -257,6 +261,7 @@ export default class Actions extends View {
       title: preset?.title || "",
       command: preset?.command || "",
       mode: preset?.mode || "tab",
+      pinned: preset?.pinned !== undefined ? Boolean(preset.pinned) : true,
       scoped: Boolean(preset?.scoped),
       cwd: preset?.cwd || cwd || "",
     };
@@ -271,6 +276,7 @@ export default class Actions extends View {
       title: item.title || "",
       command: item.command || "",
       mode: MODES.some((m) => m.id === item.mode) ? item.mode : "tab",
+      pinned: Boolean(item.pinned),
       scoped: Boolean(item.cwd),
       cwd: item.cwd || cwd || "",
     };
@@ -316,18 +322,19 @@ export default class Actions extends View {
     cx.notify();
     try {
       const mode = MODES.some((m) => m.id === this.draft.mode) ? this.draft.mode : "tab";
+      const pinned = Boolean(this.draft.pinned);
       const boundCwd = this.draft.scoped && this.draft.cwd ? this.draft.cwd : null;
       let next;
       if (this.draft.id) {
         next = this.items.map((it) => {
           if (it.id !== this.draft.id) return it;
-          const updated = { ...it, title, command, mode, at: Date.now() };
+          const updated = { ...it, title, command, mode, pinned, at: Date.now() };
           if (boundCwd) updated.cwd = boundCwd;
           else delete updated.cwd;
           return updated;
         });
       } else {
-        const rec = { id: uid(), title, command, mode, pinned: false, at: Date.now() };
+        const rec = { id: uid(), title, command, mode, pinned, at: Date.now() };
         if (boundCwd) rec.cwd = boundCwd;
         next = [rec, ...this.items];
       }
@@ -557,6 +564,32 @@ export default class Actions extends View {
           )
           .child(div().text_size(10.5).text_color(t.dim).child(activeMode.hint))
       )
+      .child(
+        h_flex()
+          .id("act-pin-toggle")
+          .gap(7)
+          .items_center()
+          .cursor_pointer()
+          .on_click((_e, cx) => {
+            this.draft.pinned = !this.draft.pinned;
+            cx.notify();
+          })
+          .children([
+            h_flex()
+              .w(14)
+              .h(14)
+              .rounded(4)
+              .border_1()
+              .border_color(d.pinned ? t.accent : t.input)
+              .bg(d.pinned ? t.accent : t.background)
+              .items_center()
+              .justify_center()
+              .text_size(9.5)
+              .text_color(t.accent_foreground)
+              .child(d.pinned ? "✓" : ""),
+            div().text_size(11.5).text_color(t.muted).child("固定到顶栏快捷运行"),
+          ])
+      )
       .when(Boolean(cwd), (el) =>
         el.child(
           h_flex()
@@ -657,7 +690,7 @@ export default class Actions extends View {
             this.iconBtn(
               `pin-${item.id}`,
               item.pinned ? "star-filled" : "star",
-              item.pinned ? "取消置顶" : "置顶动作",
+              item.pinned ? "取消固定到顶栏" : "固定到顶栏快捷运行",
               (cx) => this.togglePin(item, cx),
               t,
               { accent: item.pinned }
@@ -670,6 +703,22 @@ export default class Actions extends View {
               .text_size(12.5)
               .text_color(t.foreground)
               .child(item.title),
+            ...(item.pinned
+              ? [
+                  div()
+                    .px(5)
+                    .h(17)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .rounded(4)
+                    .bg(t.selected)
+                    .text_size(10)
+                    .font_medium()
+                    .text_color(t.accent)
+                    .child("顶栏"),
+                ]
+              : []),
             ...(item.cwd
               ? [
                   div()
@@ -858,9 +907,103 @@ export default class Actions extends View {
       );
   }
 
+  renderQuickMenu(t) {
+    const { cwd } = activeLocation();
+    const list = sortItems(this.items, cwd).filter((it) => !it.cwd || sameDirOrChild(cwd, it.cwd));
+    return v_flex()
+      .id("actions-quick-menu")
+      .size_full()
+      .bg(t.popover)
+      .p(6)
+      .gap(4)
+      .child(
+        h_flex()
+          .flex_none()
+          .px(8)
+          .py(6)
+          .items_center()
+          .justify_between()
+          .border_b_1()
+          .border_color(t.border)
+          .children([
+            div().font_semibold().text_size(12.5).text_color(t.foreground).child("快捷动作"),
+            div()
+              .id("qm-manage")
+              .text_size(11)
+              .text_color(t.accent)
+              .cursor_pointer()
+              .on_click(() => {
+                closeOverlay(props()?.overlay);
+                run("layout.select", { stack: "panel-body", child: "actions" });
+                run("layout.show", { id: "panel" });
+              })
+              .child("管理动作 ›"),
+          ])
+      )
+      .child(
+        div()
+          .id("qm-scroll")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .overflow_y_scrollbar()
+          .child(
+            v_flex()
+              .w_full()
+              .py(4)
+              .gap(2)
+              .when(list.length === 0, (el) =>
+                el.child(div().p(12).text_size(12).text_color(t.dim).child("暂无适用动作"))
+              )
+              .children(
+                list.map((it) => {
+                  const modeInfo = MODES.find((m) => m.id === it.mode) || MODES[0];
+                  return h_flex()
+                    .id(`qm-it-${it.id}`)
+                    .flex_none()
+                    .px(8)
+                    .py(7)
+                    .gap(8)
+                    .items_center()
+                    .rounded(7)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover))
+                    .on_click(() => {
+                      closeOverlay(props()?.overlay);
+                      this.runCommand(it.title, it.command, it.mode, it.cwd, it.id);
+                    })
+                    .children([
+                      svg(ICON("play")).size(12).flex_none().text_color(t.accent),
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(1)
+                        .children([
+                          div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(it.title),
+                          div().truncate().text_size(10.5).text_color(t.dim).child(it.command),
+                        ]),
+                      div()
+                        .px(5)
+                        .h(17)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .rounded(4)
+                        .bg(t.raised)
+                        .text_size(10)
+                        .text_color(t.dim)
+                        .child(modeInfo.badge),
+                    ]);
+                })
+              )
+          )
+      );
+  }
+
   render(cx) {
-    this.syncScripts(cx);
     const t = theme();
+    if (this.isQuickMenu) return this.renderQuickMenu(t);
+    this.syncScripts(cx);
     const { cwd } = activeLocation();
 
     const visible = sortItems(this.items, cwd).filter((it) => {

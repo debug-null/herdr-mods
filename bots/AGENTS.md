@@ -1,75 +1,46 @@
-# bots — herdr-app 跨机常驻个人 Bot 系统（终端原生）
+# bots — herdr-app 常驻个人 Bot 系统
 
-主数据库位于 `~/.config/herdr-app/data/bots.db`（SQLite WAL），每个 Bot 的人设与记忆位于 `~/.config/herdr-app/bots/<bot_id>/{SOUL.md, MEMORY.md, AGENTS.md, CLAUDE.md, PEERS.md}`。支持本机与 SSH 远端（如 `mac-mini`）运行 OpenCode、Claude Code、Devin、OMP、Codex 与 Pi。
+**一个 Bot = 固定名字 + SOUL.md / MEMORY.md + 一个主终端。** Bot 不再有话题、聊天驱动或连接器；
+对话就是 Bot 家目录下那个真实终端里跑的 Agent CLI（`home-<bot_id>`），协作由 `bots/collab.py` 负责。
 
-> **Bot 就是终端。** Bot 拥有自己的 Herdr **空间**（工作目录 = Bot 家目录），每个话题是空间里的**真实标签页**，
-> Agent CLI 就跑在该标签页的**真实终端**里。对话不再由 mod 画布重绘，消息一律走 Herdr 自己的 `hc send`。
+- 主库：`~/.config/herdr-app/data/bots.db`（SQLite WAL）
+- Bot 家目录：`~/.config/herdr-app/bots/<bot_id>/`，内含 `SOUL.md`、`MEMORY.md`（人设与记忆，可手改）
+  和托管文件 `AGENTS.md` / `CLAUDE.md` / `bot.json`（由 `db.write_bot_home` 重写，勿手改）
+- 主终端标签：`herdr.bot=<id>`；协作还用到 `herdr.bot_from` / `bot_wait`（问答配对）、
+  `herdr.bot_owner` / `bot_title` / `bot_state`（支线状态）
 
-## 对象映射
-
-| Bot 概念 | Herdr 原生对象 |
-|---|---|
-| Bot | space（名字 = Bot 名，folder = `~/.config/herdr-app/bots/<id>/`） |
-| 话题 | 该 space 里的 tab（原生标签栏可见） |
-| 会话 | tab 里的 terminal（标签 `herdr.bot=<id>`、`herdr.bot_chat=<chat_id>`） |
-| 人设 / 记忆 | `SOUL.md` / `MEMORY.md` / 托管 `AGENTS.md` / `CLAUDE.md`（Agent 自动加载） |
-| 给 Bot 发消息 | `hc send <terminal> "<text>"` |
-| Bot ↔ Bot | `hc send <对方 terminal>`，地址见 `PEERS.md` |
-| 状态 | `agents()` / `terminals()[].status`（Agent 自报 OSC 7501） |
-
-## CLI：`herdr-bot`
-
-已软链至 `~/.local/bin/herdr-bot`：
+## CLI：`herdr-bot`（已软链至 `~/.local/bin/herdr-bot`）
 
 ```bash
-# 查看可用模板与已有 Bot
-herdr-bot templates [--json]
-herdr-bot ls [--json]
-herdr-bot show <bot_id> [--json]
+# 管理
+herdr-bot templates | ls | bundle [--json]          # 模板 / Bot 列表 / 一次打包
+herdr-bot show <bot_id> [--json]                    # Bot 详情 + 人设 + 文件清单
+herdr-bot create --name "幕僚长" --template chief --agent opencode [--machine mac-mini]
+herdr-bot update <bot_id> [--name/--agent/--model/--effort/--avatar/--color/--machine]
+herdr-bot delete <bot_id>                           # 移入 bots/.trash/，可恢复
+herdr-bot mark-read <bot_id>
+herdr-bot persona-get <bot_id> [--json]
+herdr-bot persona-set <bot_id> [--soul/--memory/--stdin-json]
+herdr-bot tidy-memory <bot_id>                      # MEMORY.md 去重，重复项归档 memory/archive.md
+herdr-bot orca-list | import-orca <id> [--force] | import-orca-all   # 导入 ~/.orca/bots
 
-# 创建本机或跨机 Bot
-herdr-bot create --name "幕僚长" --template chief --agent opencode
-herdr-bot create --name "远端巡检" --template inspector --agent omp --machine mac-mini
-
-# 管理同一 Bot 下的多个话题对话（共享 SOUL.md / MEMORY.md）
-herdr-bot chat-new <bot_id> --title "鉴权改造专项"
-herdr-bot chat-select <bot_id> <chat_id>
-herdr-bot chat-archive <bot_id> <chat_id>
-
-# 启动一个真实终端所需的全部参数（直接喂给 space.new / tab.new --argv）
-herdr-bot launch <bot_id> [--chat <chat_id>] --json
-# 记录话题与真实 space / tab / terminal 的绑定关系
-herdr-bot bind <bot_id> --chat <chat_id> --space <sp> --tab <tb> --terminal <t7> --json
-
-# 查看 / 更新人设与记忆（自动刷新托管 AGENTS.md / CLAUDE.md）
-herdr-bot persona-get <bot_id> --json
-herdr-bot persona-set <bot_id> --memory "# MEMORY..."
-
-# 删除 Bot（安全移入 ~/.config/herdr-app/bots/.trash/）
-herdr-bot delete <bot_id>
-
-# 查看/导入 ~/.orca/bots 中已有的 Orca Bot（只复制 SOUL.md / MEMORY.md / memory/ / skills/，不改原目录）
-herdr-bot orca-list [--json]
-herdr-bot import-orca <orca_id> [--force] --json
-herdr-bot import-orca-all --json
-
-# 右侧 Bot 边栏的连接器、记忆维护与自动化计划开关
-herdr-bot connector-add <bot_id> --kind feishu|telegram|wecom|slack|github|webhook --name "飞书" --json
-herdr-bot connector-update <connector_id> --status connected|disabled|needs_auth --json
-herdr-bot connector-remove <connector_id> --json
-herdr-bot tidy-memory <bot_id> --json
-herdr-bot update <bot_id> --look-around on|off --tidy-memory on|off --json
-herdr-bot show <bot_id> [--chat <chat_id>] --json
+# 协作（实现在 bots/collab.py；目前只支持本机 Bot，machine 非空会报错）
+herdr-bot open <bot> [--focus]                      # 打开主终端，没启动就启动并接回原会话
+herdr-bot peers                                     # 各 Bot 名字、职责、状态
+herdr-bot ask <bot> "<问题>"                         # 问另一个 Bot；文本用 - 表示从 stdin 读
+herdr-bot reply <bot> "<答案>"                       # 回复提问（只能在 Bot 自己的终端里用）
+herdr-bot spawn --title "短标题" [--cwd 项目路径] [--write] "<完整任务>"   # 派支线
+herdr-bot follow <标题或地址> "<补充>"               # 给还开着的支线补充要求 / 返工
+herdr-bot tasks                                     # 还开着的支线和状态
+herdr-bot report [--blocked] "<结论>"                # 支线回报（只能在支线终端里用）
+herdr-bot sync                                      # 把各 Bot 当前会话 id 记回库
+herdr-bot refresh                                   # 重写所有 Bot 的托管文件
 ```
 
-## Herdr GPUI 集成
+## 支线规则
 
-- `mods/bots`：左侧栏顶部 `Bots` 卡片列表（20 个真实 Orca 吉祥物、真实终端地址、支线话题缩进、导入弹窗、弹簧新建弹窗）。
-  点击 Bot = 创建/选中它的**真实空间与标签页**；底部快速发送框 = `hc send`。
-  命令：`bots.open` / `bots.exit` / `bots.right` / `bots.tab:<tab>` / `bots.sub:<soul|memory|skills>` /
-  `bots.soul-edit:on|off` / `bots.chat-<bot_id>` / `bots.topic:<chat_id>` / `bots.send:<text>` / `bots.activate` /
-  `bots.import` / `bots.new` / `bots.bump`。
-- `mods/bots/runtime.js`：终端原生运行时（`ensureChatTerminal` / `activateChat` / `sendToChat` / `syncPeers`）。
-- `mods/bot-chat`：只剩**右侧 Bot 配置面板**（主页 / 灵魂与记忆 / 连接器 / 话题 / 文件 / 设置 + 42px 活动栏）。
-  话题页签列出真实标签页与终端地址，点击即 `tab.select`，新建即 `tab.new`。
-- Bot 的空间 / 标签页 / Agent 现在都是真的，因此 **Spaces / Tabs / Agents / 已归档 一律正常显示**，不再隐藏。
+- **Bot 是管家，支线是独立 Agent**：支线是另开的终端里的完整 Agent CLI，不是 Bot 自带的 subagent。写代码、排查类的活自动派，小事 Bot 自己做；Bot 的 `skills/` 清单随任务附给支线。规则写在 `db.collab_section`。
+- **默认只读**；主人要求修改代码时加 `--write`。同一项目同时只允许一个 `--write` 支线。
+- 支线看不到主对话，`task` 里要写完整目标、范围和验收标准；`--cwd` 必须是项目目录，不能是 Bot 家目录。
+- 完成后支线自己跑一次 `herdr-bot report "…"`，卡住用 `--blocked`，回报即结束、不等待。
+- `ask` / `reply` / `spawn` 在 Bot 终端里运行时按 `HC_TERMINAL_ID` 自动识别身份；`spawn` 也可用 `--owner` 显式指定派发者。

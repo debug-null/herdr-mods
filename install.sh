@@ -54,8 +54,8 @@ chmod +x "$APP/reflections/reflect.py"
 cp "$SRC/archive/archive" "$SRC/archive/db.py" "$SRC/archive/resolve.py" "$SRC/archive/AGENTS.md" "$APP/archive/"
 chmod +x "$APP/archive/archive" "$APP/archive/resolve.py"
 
-cp "$SRC/bots/bot" "$SRC/bots/db.py" "$SRC/bots/templates.py" "$SRC/bots/remote_driver.py" "$SRC/bots/RULES.md" "$SRC/bots/AGENTS.md" "$APP/bots/"
-chmod +x "$APP/bots/bot" "$APP/bots/remote_driver.py"
+cp "$SRC/bots/bot" "$SRC/bots/db.py" "$SRC/bots/templates.py" "$SRC/bots/collab.py" "$SRC/bots/extras.py" "$SRC/bots/RULES.md" "$SRC/bots/AGENTS.md" "$APP/bots/"
+chmod +x "$APP/bots/bot"
 
 # 5. Symlink CLIs into ~/.local/bin
 ln -sfn "$APP/sched/sched" "$HOME/.local/bin/herdr-sched"

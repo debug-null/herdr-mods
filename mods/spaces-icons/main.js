@@ -5,7 +5,12 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { appHome, checking, home, spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, writeTextFile } from "herdr";
+import { appHome, checking, home, spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, writeTextFile,
+  agents,
+  setAgentOrder,
+  focused,
+  terminals,
+} from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -366,7 +371,9 @@ export default class Spaces extends View {
       }
       this.ordering.machines = [...moved];
     }
-    return out.filter(r => this.shown.has(r.w.id));
+    // Bots have their own list (mods/bots).
+    const botSpaces = new Set(Object.values(shared("bots.spaces") ?? {}));
+    return out.filter(r => this.shown.has(r.w.id) && !botSpaces.has(r.w.id));
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -575,7 +582,36 @@ export default class Spaces extends View {
       .child(image(rel).size(15));
   }
 
-  row({ w, i, g, tree }, t) {
+  row(r, t) {
+    const mine = this.agentsOf(r.w.id);
+    return v_flex().id(`project-${r.w.id}`).flex_none().child(this.spaceRow(r, t)).children(mine.map((a) => this.agentRow(a, t)));
+  }
+
+  /** Agents working in a space; bots and their side tasks have their own list (mods/bots). */
+  agentsOf(spaceId) {
+    const labels = new Map(terminals().map((x) => [x.address, x.labels ?? {}]));
+    const isBot = (a) => labels.get(a.address)?.["herdr.bot"] || labels.get(a.address)?.["herdr.bot_owner"];
+    return agents().filter((a) => a.space === spaceId && !isBot(a));
+  }
+
+  agentRow(a, t) {
+    const on = focused()?.terminal === a.address;
+    const title = String(a.title || a.name || a.program?.name || a.address).replace(/^[^\p{L}\p{N}]+/u, "");
+    const mark = a.status === "working"
+      ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)
+      : a.status === "blocked" || a.status === "done"
+        ? div().size(7).mx(2).flex_none().rounded(4).bg(t[a.status])
+        : div().size(7).mx(2).flex_none().rounded(4).border(1.5).border_color(t.dim);
+    return h_flex().id(`agent-${a.address}`).h(26).mb(2).ml(20).pl(9).pr(8).gap(8).flex_none().items_center().rounded(7).cursor_pointer()
+      .when(on, el => el.bg(t.selected))
+      .when(!on, el => el.hover(s => s.bg(t.hover)))
+      .on_click(() => run("agent.focus", { terminal: a.address }))
+      .child(mark)
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on || a.status === "working" ? t.foreground : t.muted).child(title))
+      .when(a.status === "blocked", el => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("等你处理")));
+  }
+
+  spaceRow({ w, i, g, tree }, t) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
@@ -668,6 +704,7 @@ export default class Spaces extends View {
     }
     if (changed) setShared("space.colors", kept);
     const list = this.grouped(t, collapsed);
+    setAgentOrder(this.ordered().flatMap((r) => this.agentsOf(r.w.id).map((a) => a.address)));
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {
@@ -678,10 +715,10 @@ export default class Spaces extends View {
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
-        .when(!collapsed, el => el.child("Spaces"))
+        .when(!collapsed, el => el.child("项目"))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
-      .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+          .tooltip("打开项目").on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
+      .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })

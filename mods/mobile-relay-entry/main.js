@@ -2,7 +2,9 @@
 // 与 sched-entry 范式一致：状态点 + 名称，紧凑侧栏自适应。
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, focused, layout, panes, run, spaces, theme } from "herdr";
+import { checking, focused, layout, panes, run, spaces, theme,
+  props,
+} from "herdr";
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -63,6 +65,26 @@ export default class MobileRelayEntry extends View {
     const dotColor = this.running ? t.done : t.dim;
 
     const tip = `Mobile Relay · ${this.running ? "运行中" : "已停止"}`;
+
+    if (props()?.compact) {
+      return h_flex().size_full().items_center().justify_center().bg(t.chrome).child(
+        div()
+          .id("relay-icon")
+          .relative()
+          .size(28)
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .cursor_pointer()
+          .tooltip(`手机连接：${this.running ? "在线" : "已停止"}`)
+          .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .on_click(() => this.open())
+          .child(svg("mods/mobile-relay-entry/phone.svg").size(15))
+          .when(Boolean((this.running ? t.ansi2 : null)), (el) => el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg((this.running ? t.ansi2 : null)))),
+      );
+    }
 
     return h_flex()
       .size_full()

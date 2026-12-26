@@ -805,7 +805,7 @@ test("syncLiveCache auto-archives immediately when agent exits back to zsh (/exi
   assert.equal(h.state.archivesDb.size, 1, "must not double-archive when closing leftover zsh");
 });
 
-test("syncLiveCache tracks bot terminals like real work: they live in a real tab", async () => {
+test("syncLiveCache leaves bot terminals alone: a bot resumes its own conversation", async () => {
   const h = makeHarness();
   h.state.spaces.push({
     id: "sp_bots",
@@ -851,14 +851,12 @@ test("syncLiveCache tracks bot terminals like real work: they live in a real tab
   };
 
   const live = await h.ctrl.syncLiveCache();
-  assert.ok(live.t_bot, "a bot terminal lives in a real tab and must be tracked");
-  assert.equal(live.t_bot.agent, "opencode");
+  assert.equal(live.t_bot, undefined);
 
-  // The agent exits -> its pane is closed and the work is archived like any other.
   h.state.terminals.find((t) => t.address === "t_bot").state = "finished";
   h.state.panes = h.state.panes.filter((p) => p.terminal !== "t_bot");
   await h.ctrl.syncLiveCache();
-  assert.equal(h.state.archivesDb.size, 1, "bot work is real work and belongs in the Archive Shelf");
+  assert.equal(h.state.archivesDb.size, 0);
 });
 
 

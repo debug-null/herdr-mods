@@ -3,11 +3,7 @@
 
 export const BOTS_VERSION_KEY = "bots.version";
 export const BOTS_SPACES_KEY = "bots.spaces";
-export const BOTS_UI_KEY = "bots.ui";
-export const BOTS_PREV_PANEL_KEY = "bots.prev_panel";
 export const SHELF_NODE_ID = "bots-shelf";
-
-export const INSPECTOR_TABS = ["home", "soul", "connectors", "chats", "files", "settings"];
 
 export const MASCOT_CODES = [
   "A1", "B1", "D1", "E1", "F1", "G1", "H1", "H2", "I1", "J1",
@@ -17,24 +13,6 @@ export const MASCOT_CODES = [
 export function mascotPath(avatar) {
   const m = /^mascot:([A-Z][0-9])$/.exec(String(avatar || "").trim());
   return m && MASCOT_CODES.includes(m[1]) ? `mods/bots/mascots/${m[1]}.svg` : null;
-}
-
-export function normalizeBotUi(raw) {
-  const r = raw && typeof raw === "object" ? raw : {};
-  const tab = INSPECTOR_TABS.includes(r.tab) ? r.tab : "home";
-  const soulSub = ["soul", "memory", "skills"].includes(r.soulSub) ? r.soulSub : "soul";
-  return {
-    active: Boolean(r.active && r.botId),
-    botId: r.botId ? String(r.botId) : null,
-    chatId: r.chatId ? String(r.chatId) : null,
-    tab,
-    soulSub,
-    soulEdit: Boolean(r.soulEdit),
-    surface: r.surface === "terminal" ? "terminal" : "chat",
-    rightOpen: r.rightOpen !== false,
-    spaceId: r.spaceId ? String(r.spaceId) : null,
-    v: Number(r.v || 0),
-  };
 }
 
 export const BOT_PALETTE = [
@@ -72,172 +50,128 @@ export function avatarIconPath(avatarKey) {
   return AVATAR_ICONS[avatarKey] || AVATAR_ICONS.bot;
 }
 
-export function formatBotAge(tsMs, nowMs = Date.now()) {
-  if (!tsMs) return "";
-  const sec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
-  if (sec < 60) return "刚刚";
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h`;
-  return `${Math.floor(hr / 24)}d`;
+export function formatElapsed(fromMs, nowMs = Date.now()) {
+  const min = Math.floor(Math.max(0, nowMs - Number(fromMs || nowMs)) / 60000);
+  if (min < 1) return "刚刚";
+  if (min < 60) return `${min} 分钟`;
+  return min < 1440 ? `${Math.floor(min / 60)} 小时` : `${Math.floor(min / 1440)} 天`;
 }
 
-export function computeBotsShelfPx(
-  { open = true, count = 0, subRows = 0, collapsedRail = false, quickSend = false } = {},
-) {
-  const HEADER_H = 36;
-  const QUICK_SEND_H = 36;
-  if (collapsedRail || !open || count <= 0) return HEADER_H;
-  // 36px header + 8px vertical pad + 48px Orca card rows + 28px nested subthread rows,
-  // plus the quick-send row, capped at 360px
-  const quick = quickSend ? QUICK_SEND_H : 0;
-  return Math.min(
-    360,
-    HEADER_H + 8 + quick + count * 48 + Math.max(0, Number(subRows) || 0) * 28,
+/** Today 08:40 / 昨天 21:12 / 12-24 */
+export function clockText(ms, nowMs = Date.now()) {
+  const d = new Date(Number(ms));
+  const two = (n) => String(n).padStart(2, "0");
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  const days = Math.round((new Date(nowMs).setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+  return days <= 0 ? time : days === 1 ? `昨天 ${time}` : `${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+/** The last thing an agent's screen says it did: its marked step lines, not its input box. */
+export function lastOutput(screen = "") {
+  const steps = String(screen || "")
+    .split("\n")
+    .map((x) => x.trim())
+    .filter((x) => /^[✓✗●⏺•→▸]\s+\S/.test(x) && !/^⏺ [~/]/.test(x));
+  return steps.pop() || "";
+}
+
+const SHELLS = new Set(["zsh", "bash", "sh", "fish", "nu", "dash", "ksh"]);
+const LINK_TTL_MS = 30 * 60 * 1000;
+
+const statusOf = (t) => (typeof t?.status === "string" ? t.status : t?.status?.state) || null;
+
+/** `<bot id>@<ms>` labels written by bots/collab.py; stale ones count as unset. */
+export function linkedBot(value, nowMs = Date.now()) {
+  const [id, at] = String(value || "").split("@");
+  return id && Number(at) && nowMs - Number(at) < LINK_TTL_MS ? id : null;
+}
+
+/** The bot's live main terminal. */
+export function homeTerminal(terminals, botId) {
+  return (
+    (terminals || []).find(
+      (t) =>
+        t?.state === "live" &&
+        t.labels?.["herdr.bot"] === botId &&
+        [undefined, `home-${botId}`].includes(t.labels["herdr.bot_chat"]),
+    ) || null
   );
 }
 
-export function deriveBotRuntimeState(
-  bot,
-  { terminals = [], agents = [], machines = [], nowMs = Date.now() } = {},
-) {
-  const machine = bot?.machine && bot.machine !== "local" ? bot.machine : null;
-  const activeChat = bot?.active_chat || bot?.chats?.[0] || null;
-  const activityAt = Number(activeChat?.last_activity_at || bot?.updated_at || bot?.created_at || 0);
-  const preview = (activeChat?.last_preview || "").trim();
+export const agentLeft = (t) => {
+  const name = typeof t?.program === "string" ? t.program : t?.program?.name;
+  return !statusOf(t) && SHELLS.has(String(name || t?.agent || "").toLowerCase());
+};
 
-  if (machine) {
-    const mEntry = (machines || []).find((m) => m.name === machine);
-    if (mEntry && mEntry.layout === "unavailable") {
+const TASK_ORDER = { needs: 0, working: 1, done: 2 };
+
+/** Side tasks a bot sent out, the ones that need the owner first. */
+export function sideTasks(terminals, botId) {
+  return (terminals || [])
+    .filter((t) => t?.state === "live" && t.labels?.["herdr.bot_owner"] === botId)
+    .map((t) => {
+      const status = statusOf(t);
+      const mark = t.labels["herdr.bot_state"];
+      let state = "working";
+      if (status === "blocked" || status === "error" || (mark === "trust" && !status)) state = "needs";
+      else if (status !== "working" && mark === "blocked") state = "needs";
+      else if (status !== "working" && (mark === "done" || status === "done" || status === "idle")) state = "done";
       return {
-        status: "offline",
-        statusLabel: "远端离线",
-        subtitle: preview || `${machine} 未连接`,
-        urgent: 0,
-        activityAt,
-        ageText: formatBotAge(activityAt, nowMs),
-        terminalAddr: null,
-        machine,
+        address: t.address,
+        title: t.labels["herdr.bot_title"] || "支线",
+        state,
+        reported: mark === "done",
+        trust: mark === "trust" && !status,
+        startedMs: Number(t.created_ms || t.started_ms || 0),
+        cwd: t.cwd || "",
       };
-    }
-  }
-
-  const botTerms = (terminals || []).filter(
-    (t) =>
-      t?.state === "live" &&
-      t?.labels?.["herdr.bot"] === bot?.id &&
-      (machine ? String(t.address || "").startsWith(`${machine}/`) : !String(t.address || "").includes("/")),
-  );
-
-  const agentByAddr = new Map((agents || []).map((a) => [a.address, a]));
-  let topStatus = null;
-  let activeAddr = null;
-
-  for (const tm of botTerms) {
-    const ag = agentByAddr.get(tm.address);
-    const st = ag?.status || (typeof tm.status === "string" ? tm.status : tm.status?.state) || "idle";
-    if (!activeAddr || tm.labels?.["herdr.bot_chat"] === activeChat?.id) {
-      activeAddr = tm.address;
-    }
-    if (st === "blocked") {
-      topStatus = "blocked";
-      activeAddr = tm.address;
-      break;
-    }
-    if (st === "working") {
-      topStatus = "working";
-      activeAddr = tm.address;
-    } else if (!topStatus) {
-      topStatus = st;
-    }
-  }
-
-  const hasUnread = Boolean(preview && activityAt > Number(bot?.last_read_at || 0));
-
-  if (topStatus === "blocked") {
-    return {
-      status: "blocked",
-      statusLabel: "等待确认",
-      subtitle: "需要你确认权限或选择",
-      urgent: 3,
-      activityAt,
-      ageText: formatBotAge(activityAt, nowMs),
-      terminalAddr: activeAddr,
-      machine,
-    };
-  }
-
-  if (topStatus === "working") {
-    return {
-      status: "working",
-      statusLabel: "思考中…",
-      subtitle: preview ? `思考中 · ${preview}` : "正在执行任务…",
-      urgent: 2,
-      activityAt,
-      ageText: formatBotAge(activityAt, nowMs),
-      terminalAddr: activeAddr,
-      machine,
-    };
-  }
-
-  if (hasUnread) {
-    return {
-      status: "unread",
-      statusLabel: "新回复",
-      subtitle: preview,
-      urgent: 1,
-      activityAt,
-      ageText: formatBotAge(activityAt, nowMs),
-      terminalAddr: activeAddr,
-      machine,
-    };
-  }
-
-  if (botTerms.length > 0) {
-    return {
-      status: "idle",
-      statusLabel: "在线",
-      subtitle: preview || "在线待命，点击继续对话",
-      urgent: 0,
-      activityAt,
-      ageText: formatBotAge(activityAt, nowMs),
-      terminalAddr: activeAddr,
-      machine,
-    };
-  }
-
-  return {
-    status: "resting",
-    statusLabel: "待命",
-    subtitle: preview || "点击唤醒并开始对话",
-    urgent: 0,
-    activityAt,
-    ageText: formatBotAge(activityAt, nowMs),
-    terminalAddr: null,
-    machine,
-  };
+    })
+    .sort((a, b) => TASK_ORDER[a.state] - TASK_ORDER[b.state] || b.startedMs - a.startedMs);
 }
 
-export function arrangeSidebarBots(
-  items = [],
-  { hovered = false, previousOrderIds = [] } = {},
-) {
-  const list = [...items];
-  if (hovered && Array.isArray(previousOrderIds) && previousOrderIds.length) {
-    const pos = new Map(previousOrderIds.map((id, idx) => [id, idx]));
-    list.sort((a, b) => {
-      const ia = pos.has(a.bot.id) ? pos.get(a.bot.id) : 9999 + (a.bot.sidebar_order || 0);
-      const ib = pos.has(b.bot.id) ? pos.get(b.bot.id) : 9999 + (b.bot.sidebar_order || 0);
-      return ia - ib;
-    });
-    return list;
-  }
+/** "devin: 查看提交" / "OC | 鉴权结论" -> the topic alone. */
+export function topicOf(title) {
+  const s = String(title || "").replace(/^\W*(devin|claude|codex|omp|pi|opencode|oc)\s*[:|·-]\s*/i, "").trim();
+  return /^(devin|claude code|claude|codex|omp|pi|opencode)?$/i.test(s) ? "" : s;
+}
 
-  list.sort((a, b) => {
-    if (b.state.urgent !== a.state.urgent) return b.state.urgent - a.state.urgent;
-    if (b.state.activityAt !== a.state.activityAt) return b.state.activityAt - a.state.activityAt;
-    return (a.bot.sidebar_order || 0) - (b.bot.sidebar_order || 0);
-  });
-  return list;
+/**
+ * What one bot is doing, in the owner's words.
+ * tone: needs | working | waiting | done | idle | off
+ */
+export function botView(bot, { terminals = [], agents = [], bots = [], nowMs = Date.now() } = {}) {
+  const term = homeTerminal(terminals, bot?.id);
+  const tasks = sideTasks(terminals, bot?.id);
+  const nameOf = (id) => bots.find((b) => b.id === id)?.name || id;
+  const out = (tone, text) => ({ tone, text, term, tasks });
+  const role = bot?.role || "";
+  const stuck = tasks.find((k) => k.state === "needs");
+  const running = tasks.filter((k) => k.state === "working").length;
+
+  if (bot?.machine) return out("off", `在 ${bot.machine} 上`);
+  // agents() turns done into idle once the owner has looked; terminals() keeps the raw word.
+  const seen = agents.find((a) => a.address === term?.address)?.status;
+  const status = term && !agentLeft(term) ? seen || statusOf(term) || "idle" : null;
+  if (status === "blocked") return out("needs", "等你确认");
+  if (status === "error") return out("needs", "出错了，点开看看");
+  if (stuck) return out("needs", `支线「${stuck.title}」等你处理`);
+  const asker = linkedBot(term?.labels?.["herdr.bot_from"], nowMs);
+  if (status === "working") {
+    if (asker) return out("working", `正在回答${nameOf(asker)}`);
+    const topic = topicOf(term.title);
+    return out("working", topic ? `正在处理：${topic}` : "正在处理");
+  }
+  const peer = linkedBot(term?.labels?.["herdr.bot_wait"], nowMs);
+  if (peer) return out("waiting", `在等${nameOf(peer)}回复`);
+  if (running) return out("waiting", `在等 ${running} 个支线`);
+  if (status === "done") return out("done", "有新结果，点开查看");
+  return out(status ? "idle" : "off", role || (status ? "空闲" : "点开即启动"));
+}
+
+export const SHELF = { header: 36, row: 46, task: 28, pad: 8, max: 420 };
+
+export function shelfHeight({ open = true, narrow = false, taskCounts = [] } = {}) {
+  if (narrow || !open || !taskCounts.length) return SHELF.header;
+  const tasks = taskCounts.reduce((sum, n) => sum + n, 0);
+  return Math.min(SHELF.max, SHELF.header + SHELF.pad + taskCounts.length * SHELF.row + tasks * SHELF.task);
 }

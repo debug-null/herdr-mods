@@ -3,7 +3,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
-import { filterNonBotAgents } from "./helpers.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -225,9 +224,9 @@ export default class Agents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
-    const all = terminals();
-    let list = filterNonBotAgents(agents());
+    let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
+    const all = terminals();
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();

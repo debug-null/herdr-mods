@@ -10,7 +10,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 
 | 模块 | 说明 | 快捷入口 |
 |---|---|---|
-| `mods/bots` + `mods/bot-chat` | **跨机常驻个人 Bot 系统（终端原生）**：**Bot 就是终端**——每个 Bot 拥有自己的 Herdr **空间**（工作目录 = Bot 家目录 `~/.config/herdr-app/bots/<id>/`），每个话题是空间里的**真实标签页**，Agent CLI（OpenCode / Claude / Devin / OMP / Codex / Pi）就跑在该标签页的**真实终端**里，cwd 即 Bot 家目录，因此 Agent 自动加载托管的 `AGENTS.md` / `CLAUDE.md`（人设 + 记忆 + 同行目录），无需再向对话画布注入人格；左栏点 Bot = 直接切到那个空间与标签页，`⌘⇧M` 同理；**消息传递走 Herdr 自己的 `hc send`**（左栏快速发送框），**Bot 之间也用 `hc send` 互发**，地址由托管的 `PEERS.md` 维护；右侧 42px 活动栏为 **Bot 配置面板**：主页（待处理 / 人设记忆概览 / 连接器 / 定时巡视与整理记忆）· 灵魂与记忆（`SOUL.md` 阅读/编辑保存、`MEMORY.md` 事实添加与忘记、技能）· 连接器（飞书 / Telegram / 企业微信 / Slack / GitHub / Webhook 配置管理）· 话题（真实标签页，可新建 / 归档）· 文件预览 · 设置（20 个真实 Orca 吉祥物、Agent 切换、巡视与记忆维护开关、删除）；支持从 `~/.orca/bots` 一键非破坏性导入现有 Orca Bot | 左侧栏最上方 `Bots` · `⌘⇧M` |
+| `mods/bots` | **常驻个人 Bot 系统（终端原生）**：一个 Bot = 固定名字 + `SOUL.md` / `MEMORY.md` + 一个跑 Agent CLI（OpenCode / Claude / Devin / OMP / Codex / Pi）的主终端，cwd 即 Bot 家目录 `~/.config/herdr-app/bots/<id>/`，自动加载托管的 `AGENTS.md` / `CLAUDE.md`（人设 + 记忆 + 同事名单）；左栏一处列出所有 Bot、实时状态与各自支线，`⌘⇧M` 打开最该处理的 Bot，关掉再开自动接回原会话；悬停行内齿轮打开右侧设置页（协作：派支线到项目目录 / 问同事 Bot · 人设：`SOUL.md` 编辑 · 记忆：`MEMORY.md` 事实增删 · 设置：吉祥物头像 / 换 Agent / 删除）；Bot 间 `ask` / `reply` / `spawn` / `report` 协作目前仅本机 | 左侧栏最上方 `Bots` · `⌘⇧M` |
 | `mods/board` + `mods/board-entry` | **5 列项目看板（Trello 风格）**：灵感池 → 待开发 → 进行中 → 待验收 → 已完成；支持 GPU 弹簧物理拖拽跨列与排序、宽/半屏(3+2 网格)/窄屏自适应、行内回车极速建卡、实时同步活跃 Agent 会话、一键「立即/定时派给 Agent」 | 左侧栏顶部 `Board` · `⌘⇧K` 打开 · `⌘⇧I` 全局闪记 |
 | `mods/sched` + `mods/sched-entry` | **后台定时任务系统**：常驻 `herdr-core` 引擎（关窗照跑）、支持 Shell / 发消息 / 启动新 Agent、12 条运行历史与输出查看、内置命令速查弹窗、常驻侧栏 Toast 告警 | 左侧栏底部 `定时` · `⌘⇧J` |
 | `mods/mobile-relay` + `mods/mobile-relay-entry` | **Mobile Relay 状态与启动器**：与 `定时` 并排收紧在左侧栏底部一行 | 左侧栏底部 `Relay` |
@@ -43,7 +43,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 - `herdr-sched`（`sched/sched` + `sched/engine.py`）：定时任务 CLI + 后台调度引擎
 - `herdr-board`（`board/board`）：项目看板 CLI
 - `herdr-archive`（`archive/archive` + `archive/db.py` + `archive/resolve.py`）：跨机确定性会话归档与生命周期 CLI（SQLite WAL）
-- `herdr-bot`（`bots/bot` + `bots/db.py` + `bots/remote_driver.py` + `bots/templates.py`）：跨机常驻个人 Bot 与多话题会话/人设记忆管理 CLI（SQLite WAL）
+- `herdr-bot`（`bots/bot` + `bots/collab.py` + `bots/db.py` + `bots/templates.py`）：常驻个人 Bot 的人设记忆管理与协作 CLI（问同事 / 派支线 / 回报）
 - `herdr-reflect`（`reflections/reflect.py` + `reflections/prompt.md`）：跨机每日会话反思引擎（`claude -p --no-session-persistence`），自动将未收尾高优事项去重同步至 Board 看板
 - `skills/herdr-sched`、`skills/herdr-board`：让 Claude Code / Cursor / Codex 在对话中自动识别并调用定时任务与看板
 

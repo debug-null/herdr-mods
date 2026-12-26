@@ -575,6 +575,47 @@ export default class StatusPro extends View {
       : 0;
     const curTheme = String(settings().theme || (settings().dark ? "dark" : "light"));
 
+    // At the foot of the sidebar: a running timer, and Settings. The rest is in the tab bar's More menu.
+    if (props()?.compact) {
+      return h_flex()
+        .size_full()
+        .pr(8)
+        .gap(6)
+        .items_center()
+        .bg(t.chrome)
+        .child(div().flex_1())
+        .when(timerRunning || timerPaused, (el) =>
+          el.child(
+            div()
+              .id("st-timer")
+              .px(6)
+              .rounded(6)
+              .text_size(12)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .tooltip(tm.label || "专注计时")
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => this.openTimerPopup())
+              .child(fmtCountdown(leftSec)),
+          ),
+        )
+        .child(
+          div()
+            .id("st-settings")
+            .size(28)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(7)
+            .cursor_pointer()
+            .text_color(t.dim)
+            .tooltip("设置  ⌘,")
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => run("app.settings"))
+            .child(svg("mods/bots/icons/gear.svg").size(15)),
+        );
+    }
+
     const pill = (id, icon, text, tip, onClick, opts = {}) =>
       h_flex()
         .id(id)

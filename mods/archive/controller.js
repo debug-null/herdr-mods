@@ -904,6 +904,8 @@ export function createController(deps) {
       const addr = p.terminal;
       const tm = termOf(addr);
       if (!tm || tm.state !== "live") continue;
+      // A bot resumes its own conversation; it is never an archived session.
+      if (tm.labels?.["herdr.bot"]) continue;
       activeAddrs.add(addr);
 
       const ti = tabInfo(p.tab);

@@ -15,6 +15,7 @@ import {
   run,
   spaces,
   theme,
+  props,
 } from "herdr";
 
 const TASKS = () => `${appHome()}/board/tasks.json`;
@@ -115,6 +116,26 @@ export default class BoardEntry extends View {
       : null;
 
     const tip = `Board 看板 (⌘⇧K) · 闪记灵感 (⌘⇧I) · ${live.length} 会话 · ${this.openTasks} 待办`;
+
+    if (props()?.compact) {
+      return h_flex().size_full().items_center().justify_center().bg(t.chrome).child(
+        div()
+          .id("board-icon")
+          .relative()
+          .size(28)
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .cursor_pointer()
+          .tooltip("看板  ⌘⇧K")
+          .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .on_click(() => this.open())
+          .child(svg(ICON("kanban")).size(15))
+          .when(Boolean(null), (el) => el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg(t.dim))),
+      );
+    }
 
     return h_flex()
       .size_full()

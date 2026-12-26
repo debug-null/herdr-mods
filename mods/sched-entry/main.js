@@ -17,6 +17,7 @@ import {
   spaces,
   theme,
   writeTextFile,
+  props,
 } from "herdr";
 
 const DIR = () => `${appHome()}/sched`;
@@ -215,6 +216,26 @@ export default class SchedEntry extends View {
       this.runningCount > 0
         ? svg(ICON("spinner")).size(12.5).flex_none().text_color(t.working).spin(900)
         : svg(ICON("clock")).size(12.5).flex_none().text_color(collapsed ? dotColor : active ? t.foreground : t.muted);
+
+    if (props()?.compact) {
+      return h_flex().size_full().items_center().justify_center().bg(t.chrome).child(
+        div()
+          .id("sched-icon")
+          .relative()
+          .size(28)
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .cursor_pointer()
+          .tooltip(!this.alive ? "定时任务：引擎没在运行" : this.runningCount > 0 ? `定时任务：${this.runningCount} 个在跑` : this.errorCount > 0 ? `定时任务：${this.errorCount} 个出错` : `定时任务：${this.enabledCount} 个  ⌘⇧J`)
+          .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .on_click(() => this.open())
+          .child(svg(ICON("clock")).size(15))
+          .when(Boolean((!this.alive || this.errorCount > 0 ? t.blocked : this.runningCount > 0 ? t.working : null)), (el) => el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg((!this.alive || this.errorCount > 0 ? t.blocked : this.runningCount > 0 ? t.working : null)))),
+      );
+    }
 
     return h_flex()
       .size_full()

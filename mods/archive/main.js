@@ -233,10 +233,10 @@ export default class ArchiveView extends View {
       this._lastAppliedPx = -1;
       this._prevCount = 0;
       try {
-        const saved = localStorage.getItem("archive.shelf.open");
-        this.shelfOpen = saved == null ? true : saved === "true";
+        const saved = localStorage.getItem("archive.shelf.opened");
+        this.shelfOpen = saved === "true";
       } catch {
-        this.shelfOpen = true;
+        this.shelfOpen = false;
       }
       if (checking()) return;
       this.loadShelfData(cx);
@@ -304,12 +304,7 @@ export default class ArchiveView extends View {
         const list = await runArchiveCli(["ls", "--state", "archived", "--json"]);
         const nextList = Array.isArray(list) ? list : [];
         // Auto-unfold shelf when a brand-new item lands so the user sees it immediately
-        if (nextList.length > (this._prevCount || 0) && !this.shelfOpen) {
-          this.shelfOpen = true;
-          try {
-            localStorage.setItem("archive.shelf.open", "true");
-          } catch {}
-        }
+        
         this._prevCount = nextList.length;
         this.archives = nextList;
         if (this.restoringId && !this.archives.some((a) => a.id === this.restoringId)) {
@@ -347,7 +342,7 @@ export default class ArchiveView extends View {
     this.shelfOpen = !this.shelfOpen;
     if (!this.shelfOpen) this.shelfLimit = SHELF_FIRST;
     try {
-      localStorage.setItem("archive.shelf.open", String(this.shelfOpen));
+      localStorage.setItem("archive.shelf.opened", String(this.shelfOpen));
     } catch {}
     this._lastAppliedPx = -1;
     this.syncShelfHeight();

@@ -1,1 +1,7 @@
-{ "place": "none", "title": "图片批注" }
+{
+  "place": "none",
+  "title": "图片批注",
+  "link_handlers": [
+    { "kind": "file", "pattern": "(?i)\\.(png|jpe?g|webp|gif)$" }
+  ]
+}

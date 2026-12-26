@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import tempfile
 import unittest
 
@@ -83,100 +82,7 @@ class BotsDbTests(unittest.TestCase):
         self.assertEqual(remote_bot["machine"], "mac-mini")
         self.assertEqual(len(db.list_bots(self.conn)), 2)
 
-    def test_topic_chats_and_session_binding_prevent_cross_talk(self):
-        bot = db.create_bot(
-            self.conn,
-            bots_root=self.bots_root,
-            bot_id="eng",
-            name="研发助手",
-            template_id="engineer",
-            agent="claude",
-        )
-        home_chat_id = bot["active_chat_id"]
-        topic = db.create_topic_chat(
-            self.conn,
-            bots_root=self.bots_root,
-            bot_id="eng",
-            title="登录重构专项",
-        )
-        self.assertNotEqual(topic["id"], home_chat_id)
-        self.assertNotEqual(topic["terminal_name"], f"bot-eng-home")
-        # Claude chats get distinct pre-assigned UUIDs so they never collide in the same bot folder
-        chats = db.list_chats(self.conn, "eng")
-        self.assertEqual(len(chats), 2)
-        self.assertNotEqual(chats[0]["session_id"], chats[1]["session_id"])
-
-        db.bind_chat_session(
-            self.conn,
-            topic["id"],
-            session_id="ses_locked_topic_1",
-            transcript_ref="/tmp/tx.jsonl",
-            last_preview="已完成接口设计",
-        )
-        updated_chats = db.list_chats(self.conn, "eng")
-        t_row = next(c for c in updated_chats if c["id"] == topic["id"])
-        self.assertEqual(t_row["session_id"], "ses_locked_topic_1")
-        self.assertEqual(t_row["last_preview"], "已完成接口设计")
-
-    def test_consume_persona_diff_emits_once_after_edit(self):
-        bot = db.create_bot(
-            self.conn,
-            bots_root=self.bots_root,
-            bot_id="insp",
-            name="巡检员",
-            template_id="inspector",
-            agent="opencode",
-        )
-        chat_id = bot["active_chat_id"]
-        # Unchanged right after creation -> no diff note needed
-        self.assertIsNone(
-            db.consume_persona_diff(self.conn, bots_root=self.bots_root, chat_id=chat_id)
-        )
-
-        # User edits MEMORY.md in the floating window
-        db.write_persona(
-            self.conn,
-            bots_root=self.bots_root,
-            bot_id="insp",
-            memory="# MEMORY\n- 2026-12-25 Rule: 所有汇报使用中文表格\n",
-        )
-        note = db.consume_persona_diff(
-            self.conn, bots_root=self.bots_root, chat_id=chat_id
-        )
-        self.assertIsNotNone(note)
-        self.assertIn("所有汇报使用中文表格", note)
-
-        # Subsequent turn with no further edits returns None
-        self.assertIsNone(
-            db.consume_persona_diff(self.conn, bots_root=self.bots_root, chat_id=chat_id)
-        )
-
-    def test_peek_persona_diff_preserves_update_until_explicit_commit(self):
-        bot = db.create_bot(
-            self.conn, bots_root=self.bots_root, name="幕僚长", template_id="chief"
-        )
-        cid = bot["active_chat_id"]
-        db.write_persona(
-            self.conn,
-            bots_root=self.bots_root,
-            bot_id=bot["id"],
-            memory="# MEMORY\n- 记住：测试失败不提交\n",
-        )
-        peek1 = db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
-        self.assertIsNotNone(peek1)
-        peek2 = db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
-        self.assertIsNotNone(peek2)
-        db.commit_persona_diff(
-            self.conn,
-            chat_id=cid,
-            soul_sha=peek2["soul_sha"],
-            memory_sha=peek2["memory_sha"],
-        )
-        self.assertIsNone(
-            db.peek_persona_diff(self.conn, chat_id=cid, bots_root=self.bots_root)
-        )
-
-    def test_bot_prefs_persist_and_connectors_crud(self):
+    def test_bot_prefs_persist(self):
         bot = db.create_bot(
             self.conn,
             bots_root=self.bots_root,
@@ -203,25 +109,6 @@ class BotsDbTests(unittest.TestCase):
         )
         self.assertIs(renamed["look_around_on"], False)
         self.assertIs(renamed["tidy_memory_on"], False)
-
-        conn1 = db.add_connector(
-            self.conn,
-            bot_id="ops",
-            kind="feishu",
-            name="飞书 / Lark",
-            status="connected",
-            detail="值班群 @提及",
-            how="@值班运维",
-        )
-        self.assertTrue(conn1["id"].startswith("cx-"))
-        self.assertEqual(conn1["status"], "connected")
-        listed = db.list_connectors(self.conn, "ops")
-        self.assertEqual([c["kind"] for c in listed], ["feishu"])
-        upd = db.update_connector(self.conn, conn1["id"], status="disabled", detail="已停用")
-        self.assertEqual(upd["status"], "disabled")
-        self.assertEqual(upd["detail"], "已停用")
-        db.remove_connector(self.conn, conn1["id"])
-        self.assertEqual(db.list_connectors(self.conn, "ops"), [])
 
     def test_tidy_memory_dedupes_and_archives_duplicates(self):
         bot = db.create_bot(
@@ -333,9 +220,8 @@ class BotsDbTests(unittest.TestCase):
         self.assertEqual(detail["skills"][0]["name"], "multi-source-research")
         self.assertIn("多源调研", detail["skills"][0]["description"])
         self.assertTrue(any(f["path"] == "memory/sso.md" for f in detail["files"]))
-        self.assertEqual(detail["connectors"], [])
 
-    def test_transcript_cache_roundtrip_and_soft_trash_delete(self):
+    def test_soft_trash_delete_preserves_persona_files(self):
         bot = db.create_bot(
             self.conn,
             bots_root=self.bots_root,
@@ -345,15 +231,7 @@ class BotsDbTests(unittest.TestCase):
             agent="devin",
             machine="mac-mini",
         )
-        cid = bot["active_chat_id"]
-        sample_msgs = [
-            {"id": "m1", "role": "user", "text": "检查服务状态", "tools": [], "time": 1000},
-            {"id": "m2", "role": "assistant", "text": "一切正常", "tools": [{"name": "Bash", "detail": "uptime"}], "time": 2000},
-        ]
-        db.save_transcript_cache(self.conn, cid, sample_msgs)
-        cached = db.get_transcript_cache(self.conn, cid)
-        self.assertEqual(len(cached["messages"]), 2)
-        self.assertEqual(cached["messages"][1]["text"], "一切正常")
+        self.assertEqual(bot["id"], "tempbot")
 
         # Deleting a bot moves its folder to .trash rather than permanently destroying user SOUL/MEMORY
         trash_path = db.delete_bot(
@@ -399,119 +277,6 @@ class BotsDbTests(unittest.TestCase):
         chat = db.get_chat(self.conn, "home-chief")
         self.assertEqual(chat["space_id"], "sp999")
         self.assertEqual(chat["terminal_addr"], "t9")
-
-    def test_launch_plan_preassigns_session_for_claude_only(self):
-        # opencode session ids are server-issued (ses_xxx); they cannot be preassigned.
-        self._make_bot(agent="opencode")
-        plan = db.launch_plan(
-            self.conn, "chief", bots_root=self.bots_root
-        )
-        self.assertEqual(plan["agent"], "opencode")
-        self.assertTrue(plan["home"].endswith(os.path.join("bots", "chief")))
-        self.assertTrue(os.path.isdir(plan["home"]))
-        self.assertIsNone(plan["session_id"])
-        self.assertEqual(plan["argv"], ["opencode"])
-
-        # claude accepts an arbitrary preassigned session id
-        db.update_bot(self.conn, bot_id="chief", agent="claude")
-        claude_plan = db.launch_plan(
-            self.conn, "chief", bots_root=self.bots_root
-        )
-        self.assertEqual(claude_plan["argv"][0], "claude")
-        self.assertIn("--session-id", claude_plan["argv"])
-        self.assertIn(claude_plan["session_id"], claude_plan["argv"])
-        # the preassigned id is persisted so a later relaunch can resume it
-        self.assertEqual(
-            db.get_chat(self.conn, "home-chief")["session_id"],
-            claude_plan["session_id"],
-        )
-
-    def test_launch_plan_resumes_existing_session(self):
-        self._make_bot(agent="claude")
-        db.bind_chat_session(self.conn, "home-chief", session_id="sess-42")
-        db.bind_chat_terminal(self.conn, "home-chief", terminal_addr="t7")
-        plan = db.launch_plan(self.conn, "chief", bots_root=self.bots_root)
-        self.assertEqual(plan["session_id"], "sess-42")
-        self.assertIn("--resume", plan["argv"])
-        self.assertIn("sess-42", plan["argv"])
-
-        db.update_bot(self.conn, bot_id="chief", agent="opencode")
-        db.bind_chat_session(self.conn, "home-chief", session_id="ses_abc")
-        db.bind_chat_terminal(self.conn, "home-chief", terminal_addr="t8")
-        oc_plan = db.launch_plan(self.conn, "chief", bots_root=self.bots_root)
-        self.assertEqual(oc_plan["argv"], ["opencode", "--session", "ses_abc"])
-
-    def test_launch_plan_targets_topic_chat_agent_and_model(self):
-        self._make_bot(agent="opencode")
-        topic = db.create_topic_chat(
-            self.conn, bot_id="chief", title="专项", bots_root=self.bots_root
-        )
-        plan = db.launch_plan(
-            self.conn, "chief", topic["id"], bots_root=self.bots_root
-        )
-        self.assertEqual(plan["chat_id"], topic["id"])
-        self.assertEqual(plan["agent"], "opencode")
-        self.assertTrue(plan["home"].endswith(os.path.join("bots", "chief")))
-
-    def test_launch_plan_falls_back_to_home_chat_when_chat_missing(self):
-        self._make_bot(agent="opencode")
-        plan = db.launch_plan(
-            self.conn, "chief", "no-such-chat", bots_root=self.bots_root
-        )
-        self.assertEqual(plan["chat_id"], "home-chief")
-
-    def test_cli_launch_and_bind_roundtrip(self):
-        import subprocess
-
-        self._make_bot(agent="opencode")
-        env = dict(os.environ)
-        env["HERDR_APP_HOME"] = self.app_home
-        env["HERDR_BOTS_ROOT"] = self.bots_root
-        env["HERDR_BOTS_DB"] = self.db_path
-        cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bots", "bot")
-
-        out = subprocess.run(
-            [sys.executable, cli, "launch", "chief", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=30,
-        )
-        self.assertEqual(out.returncode, 0, out.stderr)
-        plan = json.loads(out.stdout)
-        self.assertEqual(plan["bot_id"], "chief")
-        self.assertEqual(plan["chat_id"], "home-chief")
-        self.assertIsInstance(plan["argv"], list)
-        self.assertEqual(plan["argv"][0], "opencode")
-        self.assertTrue(os.path.isabs(plan["home"]))
-
-        out = subprocess.run(
-            [
-                sys.executable,
-                cli,
-                "bind",
-                "chief",
-                "--chat",
-                "home-chief",
-                "--space",
-                "sp123",
-                "--tab",
-                "tb456",
-                "--terminal",
-                "t7",
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=30,
-        )
-        self.assertEqual(out.returncode, 0, out.stderr)
-        bound = json.loads(out.stdout)
-        self.assertEqual(bound["space_id"], "sp123")
-        self.assertEqual(bound["tab_id"], "tb456")
-        self.assertEqual(bound["terminal_addr"], "t7")
-        self.assertEqual(bound["chat_id"], "home-chief")
 
 
 if __name__ == "__main__":

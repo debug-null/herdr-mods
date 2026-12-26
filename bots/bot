@@ -18,7 +18,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 try:
-    from bots import db, remote_driver, templates  # type: ignore
+    from bots import collab, db, extras, templates  # type: ignore
 except ImportError:
     import importlib.util
 
@@ -34,7 +34,9 @@ except ImportError:
 
     templates = _load_local("bots.templates", "templates.py")
     db = _load_local("bots.db", "db.py")
-    remote_driver = _load_local("bots.remote_driver", "remote_driver.py")
+    sys.modules.setdefault("db", db)
+    extras = sys.modules["extras"] = _load_local("bots.extras", "extras.py")
+    collab = _load_local("bots.collab", "collab.py")
 
 
 def _app_bin() -> str:
@@ -98,7 +100,10 @@ def cmd_bundle(_args: argparse.Namespace) -> int:
     conn = db.open_db()
     try:
         out = {
-            "bots": db.list_bots(conn),
+            "bots": [
+                {**b, "role": db.bot_role(os.path.join(db.default_bots_root(), b["id"]))}
+                for b in db.list_bots(conn)
+            ],
             "templates": templates.list_templates(),
         }
     finally:
@@ -111,8 +116,8 @@ def cmd_show(args: argparse.Namespace) -> int:
     try:
         detail = db.get_bot_detail(conn, args.bot_id)
         bot = detail["bot"]
-        cid = getattr(args, "chat", None) or bot["active_chat_id"]
-        cached = db.get_transcript_cache(conn, cid)
+        home = os.path.join(db.default_bots_root(), bot["id"])
+        log = extras.log_list(conn, bot["id"])
     except KeyError:
         sys.stderr.write(f"herdr-bot: 未找到 Bot {args.bot_id}\n")
         return 1
@@ -122,55 +127,14 @@ def cmd_show(args: argparse.Namespace) -> int:
         {
             "bot": bot,
             "persona": detail["persona"],
-            "cached": cached,
             "templates": templates.list_templates(),
-            "connectors": detail["connectors"],
             "skills": detail["skills"],
             "memoryFiles": detail["memoryFiles"],
             "files": detail["files"],
-        },
-        True,
-    )
-
-
-def cmd_launch(args: argparse.Namespace) -> int:
-    """Everything needed to start a native Herdr terminal for a bot chat."""
-    conn = db.open_db()
-    try:
-        plan = db.launch_plan(conn, args.bot_id, getattr(args, "chat", None))
-    except KeyError as exc:
-        sys.stderr.write(f"herdr-bot: {exc}\n")
-        return 1
-    finally:
-        conn.close()
-    return _emit(plan, True)
-
-
-def cmd_bind(args: argparse.Namespace) -> int:
-    """Record the native space/tab/terminal a chat runs in."""
-    conn = db.open_db()
-    try:
-        chat = db.get_chat(conn, args.chat)
-        if not chat:
-            sys.stderr.write(f"herdr-bot: 未找到话题 {args.chat}\n")
-            return 1
-        db.bind_chat_terminal(
-            conn,
-            args.chat,
-            space_id=args.space,
-            tab_id=args.tab,
-            terminal_addr=args.terminal,
-        )
-        bound = db.get_chat(conn, args.chat)
-    finally:
-        conn.close()
-    return _emit(
-        {
-            "chat_id": bound["id"],
-            "bot_id": bound["bot_id"],
-            "space_id": bound["space_id"],
-            "tab_id": bound["tab_id"],
-            "terminal_addr": bound["terminal_addr"],
+            "log": log,
+            "mcp": extras.mcp_list(home),
+            "mcpInherited": extras.mcp_inherited(bot["agent"]),
+            "schedule": extras.schedule_list(bot["id"]),
         },
         True,
     )
@@ -194,6 +158,7 @@ def cmd_create(args: argparse.Namespace) -> int:
             soul=soul_in,
         )
     finally:
+        db.refresh_bot_homes(conn)
         conn.close()
     _bump_ui()
     return _emit(bot, True)
@@ -202,6 +167,9 @@ def cmd_create(args: argparse.Namespace) -> int:
 def cmd_update(args: argparse.Namespace) -> int:
     conn = db.open_db()
     try:
+        before = db.get_bot(conn, args.bot_id)
+        if args.agent and before and args.agent != before["agent"]:
+            db.forget_chat_session(conn, f"home-{args.bot_id}")
         bot = db.update_bot(
             conn,
             bot_id=args.bot_id,
@@ -212,14 +180,9 @@ def cmd_update(args: argparse.Namespace) -> int:
             avatar=args.avatar,
             color=args.color,
             machine=args.machine if args.machine is not None else "__UNSET__",
-            look_around_on=(
-                None if args.look_around is None else args.look_around == "on"
-            ),
-            tidy_memory_on=(
-                None if args.tidy_memory is None else args.tidy_memory == "on"
-            ),
         )
     finally:
+        db.refresh_bot_homes(conn)
         conn.close()
     _bump_ui()
     return _emit(bot, True)
@@ -247,6 +210,7 @@ def cmd_import_orca(args: argparse.Namespace) -> int:
         sys.stderr.write(f"herdr-bot: {exc}\n")
         return 1
     finally:
+        db.refresh_bot_homes(conn)
         conn.close()
     _bump_ui()
     return _emit(res, True)
@@ -278,61 +242,10 @@ def cmd_import_orca_all(args: argparse.Namespace) -> int:
             except (ValueError, KeyError) as exc:
                 results.append({"id": item["id"], "imported": False, "error": str(exc)})
     finally:
+        db.refresh_bot_homes(conn)
         conn.close()
     _bump_ui()
     return _emit(results, True)
-
-
-def cmd_connector_add(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        conn_obj = db.add_connector(
-            conn,
-            bot_id=args.bot_id,
-            kind=args.kind,
-            name=args.name,
-            status=args.status or "connected",
-            detail=args.detail,
-            how=args.how,
-        )
-    except KeyError as exc:
-        sys.stderr.write(f"herdr-bot: {exc}\n")
-        return 1
-    finally:
-        conn.close()
-    _bump_ui()
-    return _emit(conn_obj, True)
-
-
-def cmd_connector_update(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        conn_obj = db.update_connector(
-            conn,
-            args.connector_id,
-            status=args.status,
-            detail=args.detail,
-            how=args.how,
-            name=args.name,
-        )
-    except KeyError as exc:
-        sys.stderr.write(f"herdr-bot: {exc}\n")
-        return 1
-    finally:
-        conn.close()
-    _bump_ui()
-    return _emit(conn_obj, True)
-
-
-def cmd_connector_remove(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        ok = db.remove_connector(conn, args.connector_id)
-    finally:
-        conn.close()
-    if ok:
-        _bump_ui()
-    return _emit({"ok": ok}, True)
 
 
 def cmd_tidy_memory(args: argparse.Namespace) -> int:
@@ -353,40 +266,10 @@ def cmd_delete(args: argparse.Namespace) -> int:
     try:
         trash = db.delete_bot(conn, bot_id=args.bot_id)
     finally:
+        db.refresh_bot_homes(conn)
         conn.close()
     _bump_ui()
     return _emit({"ok": True, "trash": trash}, True)
-
-
-def cmd_chat_new(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        chat = db.create_topic_chat(conn, bot_id=args.bot_id, title=args.title)
-        bot = db.get_bot(conn, args.bot_id)
-    finally:
-        conn.close()
-    _bump_ui()
-    return _emit({"chat": chat, "bot": bot}, True)
-
-
-def cmd_chat_select(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        bot = db.select_chat(conn, args.bot_id, args.chat_id)
-    finally:
-        conn.close()
-    _bump_ui()
-    return _emit(bot, True)
-
-
-def cmd_chat_archive(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        bot = db.archive_chat(conn, args.bot_id, args.chat_id)
-    finally:
-        conn.close()
-    _bump_ui()
-    return _emit(bot, True)
 
 
 def cmd_mark_read(args: argparse.Namespace) -> int:
@@ -411,183 +294,137 @@ def cmd_persona_set(args: argparse.Namespace) -> int:
     conn = db.open_db()
     try:
         res = db.write_persona(conn, bot_id=args.bot_id, soul=soul, memory=memory)
+        db.refresh_bot_homes(conn)
+        if soul is not None:
+            try:
+                collab.tell_rules_changed(conn, db.get_bot(conn, args.bot_id))
+            except collab.CollabError:
+                pass  # it is told with its next message instead
     finally:
         conn.close()
     _bump_ui()
     return _emit(res, True)
 
 
-def cmd_remote_sync_payload(args: argparse.Namespace) -> int:
+def _collab(fn) -> int:
     conn = db.open_db()
     try:
-        bot = db.get_bot(conn, args.bot_id)
-        if not bot:
-            sys.stderr.write(f"no such bot: {args.bot_id}\n")
-            return 1
-        db.write_bot_home(db.default_bots_root(), bot)
-        p = db.read_persona(bot_id=args.bot_id)
-        bot_json_path = os.path.join(p["home"], "bot.json")
-        with open(bot_json_path, "r", encoding="utf-8") as f:
-            bot_json_text = f.read()
+        return _emit(fn(conn), True)
+    except (collab.CollabError, ValueError) as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
     finally:
         conn.close()
 
-    return _emit(
-        {
-            "bot_id": args.bot_id,
-            "root_files": {
-                "RULES.md": p["rules_md"],
-                "OWNER.md": p["owner_md"],
-            },
-            "files": {
-                "SOUL.md": p["soul"],
-                "MEMORY.md": p["memory"],
-                "AGENTS.md": p["agents_md"],
-                "CLAUDE.md": p["claude_md"],
-                "bot.json": bot_json_text,
-            },
-        },
-        True,
+
+def _text(args: argparse.Namespace) -> str:
+    text = sys.stdin.read() if args.text == "-" else args.text
+    if not text.strip():
+        raise SystemExit("herdr-bot: 内容不能为空")
+    return text
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.open_bot(c, collab.resolve_bot(c, args.bot), focus=args.focus))
+
+
+def cmd_peers(_args: argparse.Namespace) -> int:
+    return _collab(collab.peers)
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.ask(c, args.bot, _text(args), scheduled=args.scheduled))
+
+
+def cmd_reply(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.reply(c, args.bot, _text(args)))
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    return _collab(
+        lambda c: collab.spawn(
+            c,
+            title=args.title,
+            task=_text(args),
+            cwd=args.cwd,
+            owner=args.owner,
+            agent=args.agent,
+            model=args.model,
+            write=args.write,
+        )
     )
 
 
-def cmd_prepare_send(args: argparse.Namespace) -> int:
-    user_text = sys.stdin.read().strip()
-    conn = db.open_db()
-    try:
-        bot = db.get_bot(conn, args.bot_id)
-        if not bot:
-            sys.stderr.write(f"no such bot: {args.bot_id}\n")
-            return 1
-        cid = args.chat or bot["active_chat_id"]
-        chat = db.get_chat(conn, cid)
-        if not chat:
-            sys.stderr.write(f"no such chat: {cid}\n")
-            return 1
-        peeked = db.peek_persona_diff(conn, chat_id=cid)
-        diff_note = peeked["note"] if peeked else None
-        is_new = chat["transcript_ref"] is None and (
-            chat["session_id"] is None or chat["agent"] == "claude"
-        )
-        launch_argv = remote_driver.build_launch_argv(
-            agent=chat["agent"],
-            session_id=chat["session_id"],
-            is_new=is_new,
-            model=chat["model"],
-            effort=chat["effort"],
-            transcript_ref=chat["transcript_ref"],
-        )
-        other_sids = [
-            c["session_id"]
-            for c in db.list_chats(conn, args.bot_id, include_archived=True)
-            if c["id"] != cid and c.get("session_id")
-        ]
-        persona = db.read_persona(bot_id=args.bot_id)
-    finally:
-        conn.close()
-
-    full_payload = f"{diff_note}\n\n{user_text}" if diff_note else user_text
-    return _emit(
-        {
-            "bot": bot,
-            "chat": chat,
-            "bot_home": persona["home"],
-            "launch_argv": launch_argv,
-            "exclude_sids": other_sids,
-            "payload": full_payload,
-            "persona_updated": bool(peeked),
-            "persona_shas": (
-                {"soul_sha": peeked["soul_sha"], "memory_sha": peeked["memory_sha"]}
-                if peeked
-                else None
-            ),
-        },
-        True,
-    )
+def cmd_report(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.report(c, _text(args), blocked=args.blocked, options=args.option))
 
 
-def cmd_commit_persona_diff(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        db.commit_persona_diff(
-            conn,
-            chat_id=args.chat_id,
-            soul_sha=args.soul_sha,
-            memory_sha=args.memory_sha,
-        )
-    finally:
-        conn.close()
-    return _emit({"ok": True}, True)
+def cmd_follow(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.follow(c, args.task, _text(args), owner=args.owner))
 
 
-def cmd_record_transcript(args: argparse.Namespace) -> int:
-    data = json.loads(sys.stdin.read() or "{}")
-    messages = data.get("messages") if isinstance(data.get("messages"), list) else []
-    sid = data.get("session_id")
-    tref = data.get("transcript_ref")
-    preview = data.get("last_preview")
-    latest_ts = max((int(m.get("time") or 0) for m in messages), default=0)
-
-    conn = db.open_db()
-    try:
-        db.bind_chat_session(
-            conn,
-            args.chat_id,
-            session_id=sid,
-            transcript_ref=tref,
-            last_preview=preview,
-            activity_at=latest_ts or None,
-        )
-        if messages:
-            db.save_transcript_cache(conn, args.chat_id, messages)
-    finally:
-        conn.close()
-    return _emit({"ok": True}, True)
+def cmd_answer(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.answer(c, args.log_id, _text(args)))
 
 
-def cmd_local_transcript(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
-        bot = db.get_bot(conn, args.bot_id)
-        if not bot:
-            sys.stderr.write(f"no such bot: {args.bot_id}\n")
-            return 1
-        cid = args.chat or bot["active_chat_id"]
-        chat = db.get_chat(conn, cid)
-        if not chat:
-            sys.stderr.write(f"no such chat: {cid}\n")
-            return 1
-        other_sids = [
-            c["session_id"]
-            for c in db.list_chats(conn, args.bot_id, include_archived=True)
-            if c["id"] != cid and c.get("session_id")
-        ]
-        persona = db.read_persona(bot_id=args.bot_id)
-        res = remote_driver.read_chat_transcript(
-            agent=chat["agent"],
-            bot_home=persona["home"],
-            session_id=chat["session_id"],
-            transcript_ref=chat["transcript_ref"],
-            exclude_sids=other_sids,
-        )
-        if res.get("session_id") or res.get("messages"):
-            latest_ts = max(
-                (int(m.get("time") or 0) for m in res.get("messages") or []),
-                default=0,
-            )
-            db.bind_chat_session(
-                conn,
-                cid,
-                session_id=res.get("session_id"),
-                transcript_ref=res.get("transcript_ref"),
-                last_preview=res.get("last_preview") or None,
-                activity_at=latest_ts or None,
-            )
-        if res.get("messages"):
-            db.save_transcript_cache(conn, cid, res["messages"])
-    finally:
-        conn.close()
-    return _emit(res, True)
+def cmd_restart(args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.restart(c, collab.resolve_bot(c, args.bot)))
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    def run(c):
+        bot = collab.resolve_bot(c, args.bot)
+        home = os.path.join(db.default_bots_root(), bot["id"])
+        servers = extras.mcp_list(home)
+        if args.action == "add":
+            new = extras.parse_server(args.value or "", args.name)
+            servers = [s for s in servers if s["name"] != new["name"]] + [new]
+        elif args.action != "ls":
+            if not any(s["name"] == args.value for s in servers):
+                raise ValueError(f"没有叫 {args.value} 的 MCP")
+            if args.action == "rm":
+                servers = [s for s in servers if s["name"] != args.value]
+            else:
+                servers = [{**s, "enabled": args.action == "on"} if s["name"] == args.value else s for s in servers]
+        if args.action != "ls":
+            extras.mcp_save(home, servers)
+        return servers
+
+    return _collab(run)
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    def run(c):
+        bot = collab.resolve_bot(c, args.bot)
+        if args.action == "add":
+            extras.schedule_add(bot["id"], args.value or "", args.cron or extras.daily_cron(args.daily or ""))
+        elif args.action == "rm":
+            if not any(j["id"] == args.value for j in extras.schedule_list(bot["id"])):
+                raise ValueError("没有这个定时任务")
+            extras.schedule_remove(args.value)
+        return extras.schedule_list(bot["id"])
+
+    return _collab(run)
+
+
+def cmd_tasks(_args: argparse.Namespace) -> int:
+    def mine(c):
+        bot = collab.calling_bot(c, collab.caller())
+        return collab.side_tasks(bot["id"] if bot else None)
+
+    return _collab(mine)
+
+
+def cmd_sync(_args: argparse.Namespace) -> int:
+    return _collab(lambda c: collab.sync_sessions(c) or {"ok": True})
+
+
+def cmd_refresh(_args: argparse.Namespace) -> int:
+    def run(c):
+        db.refresh_bot_homes(c)
+        return {"told": [b["name"] for b in db.list_bots(c) if collab.tell_rules_changed(c, b)]}
+
+    return _collab(run)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -608,24 +445,72 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_sh = sub.add_parser("show")
     sp_sh.add_argument("bot_id")
-    sp_sh.add_argument("--chat")
     sp_sh.add_argument("--json", action="store_true")
     sp_sh.set_defaults(func=cmd_show)
 
-    sp_lc = sub.add_parser("launch")
-    sp_lc.add_argument("bot_id")
-    sp_lc.add_argument("--chat")
-    sp_lc.add_argument("--json", action="store_true")
-    sp_lc.set_defaults(func=cmd_launch)
+    sp_op = sub.add_parser("open", help="打开 Bot 的主终端（没启动就启动并接上原会话）")
+    sp_op.add_argument("bot")
+    sp_op.add_argument("--focus", action="store_true")
+    sp_op.set_defaults(func=cmd_open)
 
-    sp_bd2 = sub.add_parser("bind")
-    sp_bd2.add_argument("bot_id")
-    sp_bd2.add_argument("--chat", required=True)
-    sp_bd2.add_argument("--space")
-    sp_bd2.add_argument("--tab")
-    sp_bd2.add_argument("--terminal")
-    sp_bd2.add_argument("--json", action="store_true")
-    sp_bd2.set_defaults(func=cmd_bind)
+    sub.add_parser("peers", help="列出 Bot、职责和状态").set_defaults(func=cmd_peers)
+    sub.add_parser("sync", help="记录各 Bot 当前会话").set_defaults(func=cmd_sync)
+    sub.add_parser("refresh", help="重写所有 Bot 的托管文件，并通知正在运行的 Bot").set_defaults(func=cmd_refresh)
+
+    for name, func, about in (
+        ("ask", cmd_ask, "问另一个 Bot"),
+        ("reply", cmd_reply, "回复另一个 Bot 的提问"),
+    ):
+        sp = sub.add_parser(name, help=about)
+        sp.add_argument("bot")
+        sp.add_argument("text", help="内容；- 表示从 stdin 读")
+        if name == "ask":
+            sp.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
+        sp.set_defaults(func=func)
+
+    sp_sw = sub.add_parser("spawn", help="派一个支线去项目目录里干活")
+    sp_sw.add_argument("--title", required=True)
+    sp_sw.add_argument("--cwd")
+    sp_sw.add_argument("--owner", help="派发者；在 Bot 终端里运行时自动识别")
+    sp_sw.add_argument("--agent")
+    sp_sw.add_argument("--model")
+    sp_sw.add_argument("--write", action="store_true", help="允许修改代码（默认只读）")
+    sp_sw.add_argument("text", help="完整任务；- 表示从 stdin 读")
+    sp_sw.set_defaults(func=cmd_spawn)
+
+    sp_fl = sub.add_parser("follow", help="给还开着的支线补充要求")
+    sp_fl.add_argument("task", help="支线标题或终端地址")
+    sp_fl.add_argument("--owner")
+    sp_fl.add_argument("text")
+    sp_fl.set_defaults(func=cmd_follow)
+    sub.add_parser("tasks", help="列出还开着的支线").set_defaults(func=cmd_tasks)
+
+    sp_an = sub.add_parser("answer", help="主人答复一条“等你决定”")
+    sp_an.add_argument("log_id", type=int)
+    sp_an.add_argument("text")
+    sp_an.set_defaults(func=cmd_answer)
+    sp_rs = sub.add_parser("restart", help="重启 Bot（接着原对话），让新的 MCP 和模型生效")
+    sp_rs.add_argument("bot")
+    sp_rs.set_defaults(func=cmd_restart)
+    sp_mc = sub.add_parser("mcp", help="这个 Bot 自己的 MCP")
+    sp_mc.add_argument("action", choices=["ls", "add", "rm", "on", "off"])
+    sp_mc.add_argument("bot")
+    sp_mc.add_argument("value", nargs="?", help="add：网址或启动命令；其余：名字")
+    sp_mc.add_argument("--name")
+    sp_mc.set_defaults(func=cmd_mcp)
+    sp_sc = sub.add_parser("schedule", help="这个 Bot 的定时任务")
+    sp_sc.add_argument("action", choices=["ls", "add", "rm"])
+    sp_sc.add_argument("bot")
+    sp_sc.add_argument("value", nargs="?", help="add：要做的事；rm：任务 id")
+    sp_sc.add_argument("--daily", help="每天几点，如 09:00")
+    sp_sc.add_argument("--cron")
+    sp_sc.set_defaults(func=cmd_schedule)
+
+    sp_rp = sub.add_parser("report", help="支线向派发者回报")
+    sp_rp.add_argument("--blocked", action="store_true")
+    sp_rp.add_argument("--option", action="append", help="给主人点的选项，可多次")
+    sp_rp.add_argument("text")
+    sp_rp.set_defaults(func=cmd_report)
 
     sp_cr = sub.add_parser("create")
     sp_cr.add_argument("--id")
@@ -651,8 +536,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp_up.add_argument("--effort")
     sp_up.add_argument("--avatar")
     sp_up.add_argument("--color")
-    sp_up.add_argument("--look-around", choices=["on", "off"])
-    sp_up.add_argument("--tidy-memory", choices=["on", "off"])
     sp_up.add_argument("--json", action="store_true")
     sp_up.set_defaults(func=cmd_update)
 
@@ -660,24 +543,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dl.add_argument("bot_id")
     sp_dl.add_argument("--json", action="store_true")
     sp_dl.set_defaults(func=cmd_delete)
-
-    sp_cn = sub.add_parser("chat-new")
-    sp_cn.add_argument("bot_id")
-    sp_cn.add_argument("--title", required=True)
-    sp_cn.add_argument("--json", action="store_true")
-    sp_cn.set_defaults(func=cmd_chat_new)
-
-    sp_cs = sub.add_parser("chat-select")
-    sp_cs.add_argument("bot_id")
-    sp_cs.add_argument("chat_id")
-    sp_cs.add_argument("--json", action="store_true")
-    sp_cs.set_defaults(func=cmd_chat_select)
-
-    sp_ca = sub.add_parser("chat-archive")
-    sp_ca.add_argument("bot_id")
-    sp_ca.add_argument("chat_id")
-    sp_ca.add_argument("--json", action="store_true")
-    sp_ca.set_defaults(func=cmd_chat_archive)
 
     sp_mr = sub.add_parser("mark-read")
     sp_mr.add_argument("bot_id")
@@ -696,31 +561,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ps.add_argument("--json", action="store_true")
     sp_ps.set_defaults(func=cmd_persona_set)
 
-    sp_rs = sub.add_parser("remote-sync-payload")
-    sp_rs.add_argument("bot_id")
-    sp_rs.set_defaults(func=cmd_remote_sync_payload)
-
-    sp_pp = sub.add_parser("prepare-send")
-    sp_pp.add_argument("bot_id")
-    sp_pp.add_argument("--chat")
-    sp_pp.add_argument("--json", action="store_true")
-    sp_pp.set_defaults(func=cmd_prepare_send)
-
-    sp_cp = sub.add_parser("commit-persona-diff")
-    sp_cp.add_argument("chat_id")
-    sp_cp.add_argument("--soul-sha", required=True)
-    sp_cp.add_argument("--memory-sha", required=True)
-    sp_cp.set_defaults(func=cmd_commit_persona_diff)
-
-    sp_rt = sub.add_parser("record-transcript")
-    sp_rt.add_argument("chat_id")
-    sp_rt.set_defaults(func=cmd_record_transcript)
-
-    sp_lt = sub.add_parser("local-transcript")
-    sp_lt.add_argument("bot_id")
-    sp_lt.add_argument("--chat")
-    sp_lt.set_defaults(func=cmd_local_transcript)
-
     sp_ol = sub.add_parser("orca-list")
     sp_ol.add_argument("--orca-root")
     sp_ol.add_argument("--json", action="store_true")
@@ -738,30 +578,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ioa.add_argument("--force", action="store_true")
     sp_ioa.add_argument("--json", action="store_true")
     sp_ioa.set_defaults(func=cmd_import_orca_all)
-
-    sp_ca = sub.add_parser("connector-add")
-    sp_ca.add_argument("bot_id")
-    sp_ca.add_argument("--kind", required=True)
-    sp_ca.add_argument("--name")
-    sp_ca.add_argument("--status")
-    sp_ca.add_argument("--detail")
-    sp_ca.add_argument("--how")
-    sp_ca.add_argument("--json", action="store_true")
-    sp_ca.set_defaults(func=cmd_connector_add)
-
-    sp_cu = sub.add_parser("connector-update")
-    sp_cu.add_argument("connector_id")
-    sp_cu.add_argument("--status")
-    sp_cu.add_argument("--detail")
-    sp_cu.add_argument("--how")
-    sp_cu.add_argument("--name")
-    sp_cu.add_argument("--json", action="store_true")
-    sp_cu.set_defaults(func=cmd_connector_update)
-
-    sp_cr2 = sub.add_parser("connector-remove")
-    sp_cr2.add_argument("connector_id")
-    sp_cr2.add_argument("--json", action="store_true")
-    sp_cr2.set_defaults(func=cmd_connector_remove)
 
     sp_tm = sub.add_parser("tidy-memory")
     sp_tm.add_argument("bot_id")
