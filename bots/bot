@@ -262,14 +262,22 @@ def cmd_tidy_memory(args: argparse.Namespace) -> int:
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
-    conn = db.open_db()
-    try:
+    def run(conn):
+        bot = db.get_bot(conn, args.bot_id)
+        if not bot:
+            raise ValueError(f"没有这个 Bot：{args.bot_id}")
+        try:
+            collab.close_bot(conn, bot)
+        except collab.CollabError:
+            pass  # 界面没开或已关闭，记录照样删
         trash = db.delete_bot(conn, bot_id=args.bot_id)
-    finally:
         db.refresh_bot_homes(conn)
-        conn.close()
-    _bump_ui()
-    return _emit({"ok": True, "trash": trash}, True)
+        return {"ok": True, "trash": trash}
+
+    rc = _collab(run)
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_mark_read(args: argparse.Namespace) -> int:

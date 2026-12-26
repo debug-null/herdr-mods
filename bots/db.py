@@ -19,6 +19,25 @@ from . import templates as tpl_mod
 SCHEMA_VERSION = "1"
 BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
 PREASSIGN_UUID_AGENTS = {"claude"}
+KNOWN_AGENTS = {"opencode", "claude", "devin", "codex", "omp", "pi"}
+
+
+def _check_agent(agent: str) -> str:
+    pick = (agent or "").strip().lower()
+    if pick not in KNOWN_AGENTS:
+        raise ValueError(f"不认识这个 Agent：{agent}。可选：{'、'.join(sorted(KNOWN_AGENTS))}")
+    return pick
+
+
+def _check_model(model: str | None) -> str | None:
+    if model is None:
+        return None
+    text = model.strip()
+    if not text:
+        return None
+    if any(c.isspace() for c in text):
+        raise ValueError("模型名里不能有空格")
+    return text
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -525,7 +544,8 @@ def create_bot(
         else slugify_bot_id(bot_id or template_id or name, existing)
     )
     norm_machine = None if (not machine or machine == "local") else machine.strip()
-    chosen_agent = (agent or tpl.get("default_agent") or "opencode").strip().lower()
+    chosen_agent = _check_agent(agent or tpl.get("default_agent") or "opencode")
+    model = _check_model(model)
     chosen_avatar = avatar or tpl["avatar"]
     chosen_color = color or tpl_mod.BOT_COLORS[len(existing) % len(tpl_mod.BOT_COLORS)]
     display_name = (name or tpl["name"] or bid).strip()
@@ -633,8 +653,8 @@ def update_bot(
         raise KeyError(f"未找到 Bot: {bot_id}")
 
     next_name = name.strip() if name else cur["name"]
-    next_agent = agent.strip().lower() if agent else cur["agent"]
-    next_model = cur["model"] if model == "__UNSET__" else (model or None)
+    next_agent = _check_agent(agent) if agent else cur["agent"]
+    next_model = cur["model"] if model == "__UNSET__" else _check_model(model)
     next_effort = cur["effort"] if effort == "__UNSET__" else (effort or None)
     next_avatar = avatar or cur["avatar"]
     next_color = color or cur["color"]
@@ -816,17 +836,18 @@ def delete_bot(
     bot_id: str,
     bots_root: str | None = None,
 ) -> str:
+    if not get_bot(conn, bot_id):
+        raise ValueError(f"没有这个 Bot：{bot_id}")
     root = bots_root or default_bots_root()
     bdir = os.path.join(root, bot_id)
-    trash_root = os.path.join(root, ".trash")
-    os.makedirs(trash_root, exist_ok=True)
-    trash_dest = os.path.join(trash_root, f"{bot_id}-{now_ms()}")
+    trash_dest = ""
+    if os.path.isdir(bdir):
+        trash_root = os.path.join(root, ".trash")
+        os.makedirs(trash_root, exist_ok=True)
+        trash_dest = os.path.join(trash_root, f"{bot_id}-{now_ms()}")
+        shutil.move(bdir, trash_dest)
     with conn:
         conn.execute("DELETE FROM bots WHERE id = ?", (bot_id,))
-    if os.path.isdir(bdir):
-        shutil.move(bdir, trash_dest)
-    else:
-        os.makedirs(trash_dest, exist_ok=True)
     return trash_dest
 
 

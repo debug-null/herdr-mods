@@ -242,6 +242,56 @@ def _accept_home_trust(addr: str) -> None:
         time.sleep(0.5)
 
 
+def _wait_agent(addr: str, timeout: float = 20.0) -> dict[str, Any]:
+    """Prove the launched agent is actually running instead of reporting success blindly."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        term = get_terminal(addr)
+        if term and term.get("state") == "live" and agent_running(term):
+            return term
+        time.sleep(0.5)
+    raise CollabError(
+        "终端开了但 Agent 没跑起来——多半是模型名或启动参数不认；"
+        "用 herdr-bot update <bot> --model/--agent 改正后重试"
+    )
+
+
+def bot_terminals(bot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Live terminals that belong to this bot: its own and the side tasks it sent out."""
+    out = []
+    for t in json.loads(hc("ls", "--json")).get("terminals", []):
+        if t.get("state") != "live":
+            continue
+        full = get_terminal(t["address"]) or {}
+        labels = full.get("labels") or {}
+        if labels.get("herdr.bot") == bot["id"] or labels.get("herdr.bot_owner") == bot["id"]:
+            out.append(full)
+    return out
+
+
+def close_bot(conn: sqlite3.Connection, bot: dict[str, Any]) -> dict[str, Any]:
+    """Deleting a bot must take its space and terminals down with it."""
+    if bot.get("machine"):
+        return {"closed": []}
+    chat = db.get_chat(conn, f"home-{bot['id']}") or {}
+    space = chat.get("space_id")
+    live_spaces = {s["id"] for s in _app_spaces()}
+    closed: list[str] = []
+    if space and space in live_spaces:
+        try:
+            app_do("space.close", id=space, confirmed=True)
+            return {"closed": [space]}
+        except CollabError:
+            pass
+    for term in bot_terminals(bot):
+        try:
+            hc("kill", term["address"])
+            closed.append(term["address"])
+        except CollabError:
+            pass
+    return {"closed": closed}
+
+
 def open_bot(
     conn: sqlite3.Connection, bot: dict[str, Any], *, task: str | None = None, focus: bool = False
 ) -> dict[str, Any]:
@@ -276,6 +326,7 @@ def open_bot(
         hc("send", term["address"], shlex.join(argv))
         _accept_home_trust(term["address"])
         _mark_rules_seen(conn, bot)
+        _wait_agent(term["address"])
         return _place(term, created=False)
 
     space = next((s["id"] for s in _app_spaces() if s["id"] == chat.get("space_id")), None)
@@ -294,6 +345,7 @@ def open_bot(
     )
     _accept_home_trust(addr)
     _mark_rules_seen(conn, bot)
+    _wait_agent(addr)
     return {"terminal": addr, "space": made.get("space"), "tab": made.get("tab"), "created": True}
 
 
@@ -475,6 +527,7 @@ def spawn(
     extras.log_add(conn, bot["id"], "task", title, cwd=folder, terminal=addr)
     note = _watch_start(addr)
     _name_tab(addr, title)
+    _wait_agent(addr)
     return {"title": title, "terminal": addr, "cwd": folder, "write": write, **note}
 
 

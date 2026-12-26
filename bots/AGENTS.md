@@ -32,9 +32,19 @@ herdr-bot reply <bot> "<答案>"                       # 回复提问（只能�
 herdr-bot spawn --title "短标题" [--cwd 项目路径] [--write] "<完整任务>"   # 派支线
 herdr-bot follow <标题或地址> "<补充>"               # 给还开着的支线补充要求 / 返工
 herdr-bot tasks                                     # 还开着的支线和状态
-herdr-bot report [--blocked] "<结论>"                # 支线回报（只能在支线终端里用）
+herdr-bot report [--blocked] [--option "选项"] "<结论>"   # 支线回报（只能在支线终端里用）
+herdr-bot answer <log_id> "<答复>"                  # 回答支线带选项的提问（界面上也能点）
+herdr-bot restart <bot>                             # 重启 Bot 主终端，接着原会话，让新 MCP / 模型生效
 herdr-bot sync                                      # 把各 Bot 当前会话 id 记回库
 herdr-bot refresh                                   # 重写所有 Bot 的托管文件
+
+# 这个 Bot 自己的 MCP 与定时任务（记录在库 / Bot 家目录，不影响别的 Bot）
+herdr-bot mcp ls <bot>                              # 列出自有 MCP（含 enabled 状态）
+herdr-bot mcp add <bot> [--name 名字] "<https://… 或 启动命令>"   # 例如 "KEY=x npx -y some-server"
+herdr-bot mcp on|off|rm <bot> <名字>
+herdr-bot schedule ls <bot>
+herdr-bot schedule add <bot> [--cron "分 时 日 月 周" | --daily "HH:MM"] "<要做的事>"
+herdr-bot schedule rm <bot> <job_id>
 ```
 
 ## 支线规则

@@ -204,6 +204,7 @@ class CollabTests(unittest.TestCase):
             "address": "side-9",
             "state": "live",
             "status": {"state": "working"},
+            "foreground": {"argv": ["opencode"]},
             "labels": {},
         }
         self.app_spaces = [

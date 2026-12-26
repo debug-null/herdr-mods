@@ -1381,6 +1381,7 @@ export default class BotsShelfView extends View {
             .min_h(0)
             .px(8)
             .overflow_y_scrollbar()
+            .mode("always")
             .children(views.map(({ bot, view }) => this.renderBot(bot, view, t, space?.id, focused()?.terminal))),
         ),
       );

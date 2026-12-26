@@ -461,7 +461,6 @@ export class BotSettings {
     const small = (text, color = t.muted) => div().w_full().text_size(12).text_color(color).child(text);
     const mono = (text) =>
       div().w_full().truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(11.5).text_color(t.dim).child(text);
-    const spinner = svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900);
 
     return v_flex()
       .w_full()
@@ -493,7 +492,7 @@ export class BotSettings {
           .children(
             running.map((k) =>
               this.entry(`now-${k.address}`, t, {
-                icon: spinner,
+                icon: svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900),
                 title: k.title,
                 details: [small(k.cwd.split("/").pop() || ""), this.live[k.address] && mono(this.live[k.address])],
                 side: formatElapsed(k.startedMs),
@@ -944,6 +943,7 @@ export class BotSettings {
           .min_h(0)
           .w_full()
           .overflow_y_scrollbar()
+          .mode("always")
           .child(div().w_full().px(16).pt(14).pb(24).child(page)),
       );
   }
