@@ -60,7 +60,7 @@ chmod +x "$APP/bots/bot"
 echo "==> 同步 mobile (Herdr Mobile / Alma Relay 桥接与 PWA)..."
 rsync -a --exclude='config.json' --exclude='logs' --exclude='.DS_Store' \
   "$SRC/mobile/" "$APP/mobile/"
-chmod +x "$APP/mobile/herdr-mobile" "$APP/mobile/relay-deploy/verify-relay.mjs"
+chmod +x "$APP/mobile/herdr-mobile" "$APP/mobile/run-node.sh" "$APP/mobile/cli.mjs" "$APP/mobile/relay-deploy/verify-relay.mjs"
 
 # 5. Symlink CLIs into ~/.local/bin
 ln -sfn "$APP/sched/sched" "$HOME/.local/bin/herdr-sched"

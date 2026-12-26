@@ -677,6 +677,20 @@ export class HerdrAdapter {
     launch();
   }
 
+  spawnCoreConnect(session = "") {
+    const args = ["connect"];
+    if (session) args.push("--session", String(session));
+    const env = {
+      ...process.env,
+      HERDR_APP_HOME: this.appHome,
+      PATH: `${path.join(os.homedir(), ".local", "bin")}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || "/usr/bin:/bin"}`,
+    };
+    return this.spawnFn(this.herdrCoreBin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env,
+    });
+  }
+
   stopWatcher() {
     this.watcherStopped = true;
     clearTimeout(this.watcherTimer);

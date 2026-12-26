@@ -120,6 +120,7 @@ export function createMobileServer(opts = {}) {
   let cfg = opts.config || loadConfig(configPath);
   if (Number.isInteger(opts.port)) cfg.port = opts.port;
   if (typeof opts.lanEnabled === "boolean") cfg.lanEnabled = opts.lanEnabled;
+  if (typeof opts.allowMachine === "boolean") cfg.allowMachine = opts.allowMachine;
 
   const webDir = opts.webDir || DEFAULT_WEB_DIR;
   const adapter = opts.adapter || new HerdrAdapter({ appHome: opts.appHome });
@@ -129,6 +130,8 @@ export function createMobileServer(opts = {}) {
 
   // Authenticated WS clients: clientObj = { socket, deviceId, watchAddr, lastScreenHash, authTimer }
   const wsClients = new Set();
+  // Active /ws/core binary bridges: entry = { socket, deviceId, child, authTimer }
+  const coreSockets = new Set();
   let lastSnapshotPushAt = 0;
   let pendingSnapshotTimer = null;
   let pollTimer = null;
@@ -176,6 +179,7 @@ export function createMobileServer(opts = {}) {
     return {
       code: invite.code,
       label: invite.label,
+      kind: invite.kind || "mobile",
       expiresAt: invite.expiresAt,
       relayPairUrl,
       lanPairUrl,
@@ -184,8 +188,30 @@ export function createMobileServer(opts = {}) {
     };
   }
 
+  function safeHostAlias() {
+    return String(os.hostname() || "remote-mac")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "remote-mac";
+  }
+
+  function formatMachineInvite(invite) {
+    const base = formatInvite(invite);
+    if (!base) return null;
+    const preferredUrl = base.relayPairUrl || base.lanPairUrl || "";
+    return {
+      ...base,
+      joinCmd: preferredUrl ? `herdr-mobile join "${preferredUrl}" --name "${safeHostAlias()}"` : "",
+    };
+  }
+
   function ensureInvite() {
-    return invites.activeInvite() || invites.createInvite("mobile");
+    return invites.activeInvite("mobile") || invites.createInvite("mobile", undefined, "mobile");
+  }
+
+  function ensureMachineInvite() {
+    return invites.activeInvite("machine") || invites.createInvite("machine", undefined, "machine");
   }
 
   function buildAdminStatus() {
@@ -200,6 +226,8 @@ export function createMobileServer(opts = {}) {
       port: activePort,
       host: activeHost,
       lanEnabled: cfg.lanEnabled,
+      allowMachine: Boolean(cfg.allowMachine),
+      activeCoreTunnels: coreSockets.size,
       lanIp,
       localUrl: `http://127.0.0.1:${activePort}`,
       lanUrl,
@@ -209,6 +237,7 @@ export function createMobileServer(opts = {}) {
       relay: relayState,
       devices: publicDevices(cfg),
       activeInvite: formatInvite(ensureInvite()),
+      activeMachineInvite: cfg.allowMachine ? formatMachineInvite(ensureMachineInvite()) : null,
     };
   }
 
@@ -225,6 +254,46 @@ export function createMobileServer(opts = {}) {
     }
   }
 
+  function teardownCoreEntry(entry, code = 4403, reason = "Tunnel closed") {
+    clearTimeout(entry.authTimer);
+    coreSockets.delete(entry);
+    if (entry.child) {
+      const child = entry.child;
+      entry.child = null;
+      try {
+        child.stdin?.end();
+      } catch {
+        // Ignore pipe errors on close.
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process already exited.
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, 800);
+      killTimer.unref?.();
+    }
+    try {
+      entry.socket.close(code, reason);
+    } catch {
+      // Ignore socket close errors.
+    }
+  }
+
+  function closeCoreSockets(deviceId, code = 4403, reason = "Device revoked") {
+    for (const entry of [...coreSockets]) {
+      if (!deviceId || entry.deviceId === deviceId) {
+        teardownCoreEntry(entry, code, reason);
+      }
+    }
+  }
+
   function closeDeviceSockets(deviceId, code = 4403, reason = "Device revoked") {
     for (const client of [...wsClients]) {
       if (!deviceId || client.deviceId === deviceId) {
@@ -236,6 +305,7 @@ export function createMobileServer(opts = {}) {
         wsClients.delete(client);
       }
     }
+    closeCoreSockets(deviceId, code, reason);
   }
 
   function sendWsJson(client, obj) {
@@ -300,6 +370,124 @@ export function createMobileServer(opts = {}) {
     );
   }
 
+  function handleCoreWsConnect(socket) {
+    const entry = {
+      socket,
+      deviceId: null,
+      child: null,
+      authTimer: null,
+    };
+    coreSockets.add(entry);
+
+    entry.authTimer = setTimeout(() => {
+      if (!entry.deviceId) teardownCoreEntry(entry, 4401, "Auth timeout");
+    }, 5000);
+    entry.authTimer.unref?.();
+
+    socket.onMessage((raw, isBinary) => {
+      if (!entry.deviceId) {
+        if (isBinary) {
+          teardownCoreEntry(entry, 4401, "Authentication required");
+          return;
+        }
+        let msg;
+        try {
+          msg = JSON.parse(typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8"));
+        } catch {
+          teardownCoreEntry(entry, 4401, "Invalid auth frame");
+          return;
+        }
+        if (!msg || msg.type !== "auth") {
+          teardownCoreEntry(entry, 4401, "Authentication required");
+          return;
+        }
+        if (!cfg.allowMachine) {
+          socket.send(JSON.stringify({ type: "error", message: "主机未开启跨电脑 Herdr 接入" }));
+          teardownCoreEntry(entry, 4403, "Machine access disabled");
+          return;
+        }
+        const device = findDeviceByToken(cfg, String(msg.token || ""));
+        if (!device || device.role !== "machine") {
+          socket.send(JSON.stringify({ type: "error", message: "需要电脑接入凭据（非手机令牌）" }));
+          teardownCoreEntry(entry, 4403, "Machine credential required");
+          return;
+        }
+        const session = typeof msg.session === "string" ? msg.session.trim() : "";
+        if (session && !/^[A-Za-z0-9._-]{1,64}$/.test(session)) {
+          socket.send(JSON.stringify({ type: "error", message: "Invalid session name" }));
+          teardownCoreEntry(entry, 4400, "Invalid session");
+          return;
+        }
+
+        clearTimeout(entry.authTimer);
+        entry.authTimer = null;
+        entry.deviceId = device.id;
+        touchDevice(device);
+
+        let child;
+        try {
+          child = adapter.spawnCoreConnect(session);
+        } catch (err) {
+          socket.send(JSON.stringify({ type: "error", message: `无法启动 herdr-core connect: ${err?.message || err}` }));
+          teardownCoreEntry(entry, 1011, "Spawn failed");
+          return;
+        }
+        entry.child = child;
+        socket.send(JSON.stringify({ type: "ready", hostName: os.hostname() }));
+
+        child.stdout?.on("data", (chunk) => {
+          if (socket.isOpen()) socket.send(Buffer.from(chunk));
+        });
+        child.stderr?.on("data", (chunk) => {
+          if (socket.isOpen()) {
+            socket.send(JSON.stringify({ type: "stderr", text: chunk.toString("utf8") }));
+          }
+        });
+        child.on("error", (err) => {
+          if (socket.isOpen()) {
+            socket.send(JSON.stringify({ type: "error", message: String(err?.message || err) }));
+          }
+          teardownCoreEntry(entry, 1011, "Core process error");
+        });
+        child.on("exit", (code, signal) => {
+          const exitCode = code ?? (signal ? 1 : 0);
+          entry.child = null;
+          coreSockets.delete(entry);
+          if (socket.isOpen()) {
+            socket.send(JSON.stringify({ type: "exit", code: exitCode }));
+            socket.close(1000, "core exited");
+          }
+        });
+        return;
+      }
+
+      if (isBinary) {
+        if (entry.child?.stdin?.writable) {
+          entry.child.stdin.write(Buffer.from(raw));
+        }
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8"));
+      } catch {
+        return;
+      }
+      if (msg?.type === "eof") {
+        try {
+          entry.child?.stdin?.end();
+        } catch {
+          // Ignore pipe errors.
+        }
+      } else if (msg?.type === "ping") {
+        if (socket.isOpen()) socket.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+      }
+    });
+
+    socket.onClose(() => teardownCoreEntry(entry, 1000, "Client closed"));
+    return true;
+  }
+
   function handleWsConnect(socket, reqPath) {
     let pathname = "/";
     try {
@@ -307,6 +495,7 @@ export function createMobileServer(opts = {}) {
     } catch {
       return false;
     }
+    if (pathname === "/ws/core") return handleCoreWsConnect(socket);
     if (pathname !== "/ws") return false;
 
     const client = {
@@ -426,14 +615,22 @@ export function createMobileServer(opts = {}) {
 
     if (method === "POST" && pathname === "/api/admin/pair") {
       const body = parseJsonBody(req.body);
-      const invite = invites.createInvite(body.label || "mobile");
-      sendJson(writer, 200, { ok: true, activeInvite: formatInvite(invite) });
+      const kind = body.kind === "machine" ? "machine" : "mobile";
+      const invite = invites.createInvite(body.label || kind, undefined, kind);
+      const formatted = kind === "machine" ? formatMachineInvite(invite) : formatInvite(invite);
+      sendJson(writer, 200, {
+        ok: true,
+        kind,
+        activeInvite: formatted,
+        ...(kind === "machine" ? { activeMachineInvite: formatted } : {}),
+      });
       return;
     }
 
     if (method === "POST" && pathname === "/api/admin/config") {
       const body = parseJsonBody(req.body);
       const prevLan = cfg.lanEnabled;
+      const prevAllowMachine = Boolean(cfg.allowMachine);
       const prevRelayUrl = cfg.relayUrl;
       const prevRelayKey = cfg.relayKey;
 
@@ -446,8 +643,15 @@ export function createMobileServer(opts = {}) {
       if (typeof body.lanEnabled === "boolean") {
         cfg.lanEnabled = body.lanEnabled;
       }
+      if (typeof body.allowMachine === "boolean") {
+        cfg.allowMachine = body.allowMachine;
+      }
 
       saveConfig(cfg, configPath);
+
+      if (prevAllowMachine && !cfg.allowMachine) {
+        closeCoreSockets(null, 4403, "Machine access disabled");
+      }
 
       if (cfg.relayUrl !== prevRelayUrl || cfg.relayKey !== prevRelayKey) {
         relayClient.reconfigure({
@@ -642,11 +846,18 @@ export function createMobileServer(opts = {}) {
           return;
         }
         const ua = String(req.headers?.["user-agent"] || req.headers?.["User-Agent"] || "");
-        const { device, deviceToken } = addDevice(cfg, { name: body.deviceName || "手机", ua }, configPath);
+        const role = consumed.kind === "machine" ? "machine" : "mobile";
+        const defaultName = role === "machine" ? "电脑" : "手机";
+        const { device, deviceToken } = addDevice(
+          cfg,
+          { name: body.deviceName || defaultName, ua, role },
+          configPath,
+        );
         sendJson(writer, 200, {
           ok: true,
           deviceId: device.id,
           deviceName: device.name,
+          role: device.role,
           deviceToken,
           hostName: os.hostname(),
         });

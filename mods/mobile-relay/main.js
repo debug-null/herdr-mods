@@ -168,7 +168,13 @@ export default class MobileRelay extends View {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         if (data.activeInvite && !data.relay) {
-          if (this.status) this.status = { ...this.status, activeInvite: data.activeInvite };
+          if (this.status) {
+            if (data.kind === "machine") {
+              this.status = { ...this.status, activeMachineInvite: data.activeMachineInvite || data.activeInvite };
+            } else {
+              this.status = { ...this.status, activeInvite: data.activeInvite };
+            }
+          }
         } else {
           this.dirtyConfig = false;
           this.relayKeyInput.set_value("");
@@ -197,21 +203,25 @@ export default class MobileRelay extends View {
     cx.spawn(async (cx) => {
       try {
         const cli = `${appHome()}/mobile/herdr-mobile`;
-        const cmd =
-          action === "stop"
-            ? `node ${shQuote(cli)} service stop`
-            : action === "restart"
-              ? `node ${shQuote(cli)} service restart`
-              : `node ${shQuote(cli)} service start`;
-        await exec("sh", ["-lc", cmd], { timeout: 15000 });
-        cx.timer.after(1400, (cx) => {
+        const r = await exec("sh", ["-lc", `${shQuote(cli)} service ${action}`], { timeout: 20000 });
+        if (r.code !== 0) {
+          const msg = String(r.stderr || r.stdout || "").trim() || `退出码 ${r.code}`;
+          this.busy = false;
+          this.notice = `服务操作失败：${msg.split("\n").slice(-3).join(" | ")}`;
+          notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
+          cx.notify();
+          return;
+        }
+        cx.timer.after(800, (cx) => {
           this.busy = false;
           this.notice = "";
           this.refresh(cx);
         });
       } catch (e) {
+        const msg = String(e?.message ?? e);
         this.busy = false;
-        this.notice = `服务操作失败：${String(e?.message ?? e)}`;
+        this.notice = `服务操作失败：${msg}`;
+        notify({ title: "服务操作失败", body: msg.slice(0, 180), level: "error" });
         cx.notify();
       }
     });
@@ -528,13 +538,82 @@ export default class MobileRelay extends View {
             .justify_between()
             .children(
               kids([
+                div().text_size(13).font_semibold().text_color(t.foreground).child("跨电脑 Herdr 互联"),
+                tabChip(
+                  "toggle-machine",
+                  s?.allowMachine ? "已允许" : "已关闭",
+                  Boolean(s?.allowMachine),
+                  !running || this.busy,
+                  () =>
+                    this.postAdmin(
+                      cx,
+                      "/api/admin/config",
+                      { allowMachine: !s?.allowMachine },
+                      s?.allowMachine ? "已关闭跨电脑接入" : "已开启跨电脑接入",
+                    ),
+                ),
+              ]),
+            ),
+          div()
+            .text_size(11)
+            .text_color(t.muted)
+            .child(
+              s?.allowMachine
+                ? `另一台电脑通过 relay.weilai.info 原生直连本机 herdr-core（当前隧道：${s.activeCoreTunnels || 0}）。`
+                : "开启后可让其他电脑免 SSH / VPN 通过同一中继连接本机 Herdr。",
+            ),
+          s?.allowMachine && s?.activeMachineInvite?.joinCmd
+            ? v_flex()
+                .w_full()
+                .gap(8)
+                .children([
+                  div()
+                    .w_full()
+                    .px(10)
+                    .py(7)
+                    .rounded(7)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(10.5)
+                    .text_color(t.foreground)
+                    .child(s.activeMachineInvite.joinCmd),
+                  h_flex()
+                    .gap(8)
+                    .flex_wrap()
+                    .children([
+                      btn(
+                        "copy-join-cmd",
+                        "复制电脑接入命令",
+                        true,
+                        () => this.copyText(s.activeMachineInvite.joinCmd, "已复制电脑接入命令"),
+                        false,
+                      ),
+                      btn(
+                        "refresh-machine-code",
+                        "刷新电脑配对码",
+                        false,
+                        () => this.postAdmin(cx, "/api/admin/pair", { kind: "machine", label: "machine" }, "已刷新电脑配对码"),
+                        this.busy,
+                      ),
+                    ]),
+                ])
+            : null,
+        ]),
+        card([
+          h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .children(
+              kids([
                 div().text_size(13).font_semibold().text_color(t.foreground).child(`已配对设备 · ${devices.length}`),
                 running
                   ? btn(
                       "rotate-code",
                       "重置连接码",
                       false,
-                      () => this.postAdmin(cx, "/api/admin/rotate", {}, "已重置连接码并断开所有手机"),
+                      () => this.postAdmin(cx, "/api/admin/rotate", {}, "已重置连接码并断开所有设备"),
                       this.busy,
                       true,
                     )
@@ -560,7 +639,23 @@ export default class MobileRelay extends View {
                         v_flex()
                           .gap(1)
                           .children([
-                            div().text_size(12).font_medium().text_color(t.foreground).child(d.name || "手机"),
+                            h_flex()
+                              .gap(6)
+                              .items_center()
+                              .children([
+                                div().text_size(12).font_medium().text_color(t.foreground).child(d.name || (d.role === "machine" ? "电脑" : "手机")),
+                                div()
+                                  .px(6)
+                                  .h(16)
+                                  .rounded(4)
+                                  .flex()
+                                  .items_center()
+                                  .bg(d.role === "machine" ? withAlpha(t.accent, "22") : t.raised)
+                                  .text_size(9.5)
+                                  .font_medium()
+                                  .text_color(d.role === "machine" ? t.accent : t.dim)
+                                  .child(d.role === "machine" ? "电脑" : "手机"),
+                              ]),
                             div().text_size(10).text_color(t.dim).child(`最近活跃：${relTime(d.lastSeenAt)}`),
                           ]),
                         btn(

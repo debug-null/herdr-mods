@@ -1,0 +1,277 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { spawn } from "node:child_process";
+import test from "node:test";
+import { BIN, decodeBinaryFrame, encodeBinaryFrame } from "../mobile/relay_client.mjs";
+import { createMobileServer } from "../mobile/server.mjs";
+import { coreWsUrl, extractSessionArg, parsePairUrl, runJoin, runTunnel, sanitizeAlias } from "../mobile/tunnel.mjs";
+import { attachWebSocketServer } from "../mobile/ws_server.mjs";
+
+const sha256Hex = (s) => crypto.createHash("sha256").update(s).digest("hex");
+
+function startMockRelay() {
+  const agents = new Map();
+  let nextWsId = 1;
+  const server = http.createServer(async (req, res) => {
+    const m = String(req.url || "").match(/^\/c\/([A-Za-z0-9_-]{16,128})(\/.*)?$/);
+    if (!m) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    const agent = agents.get(sha256Hex(m[1]));
+    if (!agent?.ws?.isOpen()) {
+      res.writeHead(502);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks);
+    const id = `r${nextWsId++}`;
+    agent.http.set(id, { res, headSent: false });
+    agent.ws.send(
+      JSON.stringify({
+        t: "hreq",
+        id,
+        method: req.method,
+        path: m[2] || "/",
+        headers: req.headers,
+        ...(body.length ? { b: body.toString("base64") } : {}),
+      }),
+    );
+  });
+
+  const wsServer = attachWebSocketServer(server, (ws, req) => {
+    const urlObj = new URL(req.url || "/", "http://localhost");
+    if (urlObj.pathname === "/agent") {
+      const th = urlObj.searchParams.get("th") || "";
+      ws.onMessage((data, isBinary) => {
+        if (isBinary) {
+          const frame = decodeBinaryFrame(data);
+          const agent = agents.get(th);
+          if (!frame || !agent) return;
+          if (frame.kind === BIN.HCHUNK) {
+            agent.http.get(frame.id)?.res.write(frame.data);
+          } else if (frame.kind === BIN.WTEXT) {
+            agent.sockets.get(frame.id)?.send(frame.data.toString("utf8"));
+          } else if (frame.kind === BIN.WBIN) {
+            agent.sockets.get(frame.id)?.send(frame.data);
+          }
+          ws.send(JSON.stringify({ t: "ack", id: frame.id, n: frame.data.byteLength }));
+          return;
+        }
+        const msg = JSON.parse(data);
+        if (msg.t === "register") {
+          agents.set(msg.tokenHash, { ws, http: new Map(), sockets: new Map() });
+          ws.send(JSON.stringify({ t: "registered", proto: 3, window: 1024 * 1024, resumed: [] }));
+          return;
+        }
+        const agent = agents.get(th);
+        if (!agent) return;
+        if (msg.t === "hres") {
+          const h = agent.http.get(msg.id);
+          if (h && !h.headSent) {
+            h.headSent = true;
+            h.res.writeHead(msg.status, msg.headers || {});
+          }
+        } else if (msg.t === "hend") {
+          const h = agent.http.get(msg.id);
+          if (h) {
+            h.res.end();
+            agent.http.delete(msg.id);
+          }
+        } else if (msg.t === "wclose") {
+          const c = agent.sockets.get(msg.id);
+          if (c) {
+            c.close(msg.code || 1000, msg.reason || "");
+            agent.sockets.delete(msg.id);
+          }
+        }
+      });
+      return;
+    }
+
+    const m = urlObj.pathname.match(/^\/c\/([A-Za-z0-9_-]{16,128})(\/.*)?$/);
+    if (!m) {
+      ws.close(4004, "not found");
+      return;
+    }
+    const agent = agents.get(sha256Hex(m[1]));
+    if (!agent?.ws?.isOpen()) {
+      ws.close(1012, "offline");
+      return;
+    }
+    const wid = `w${nextWsId++}`;
+    agent.sockets.set(wid, ws);
+    agent.ws.send(JSON.stringify({ t: "wopen", id: wid, path: (m[2] || "/") + urlObj.search }));
+    ws.onMessage((data, isBinary) => {
+      if (!agent.ws?.isOpen()) return;
+      agent.ws.send(
+        encodeBinaryFrame(isBinary ? BIN.WBIN : BIN.WTEXT, wid, isBinary ? data : Buffer.from(data, "utf8")),
+      );
+    });
+    ws.onClose(() => {
+      agent.sockets.delete(wid);
+      if (agent.ws?.isOpen()) agent.ws.send(JSON.stringify({ t: "wclose", id: wid, code: 1000 }));
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => {
+          wsServer.dispose();
+          return new Promise((res) => server.close(() => res()));
+        },
+      });
+    });
+  });
+}
+
+test("tunnel URL and session parsing helpers", () => {
+  assert.deepEqual(
+    parsePairUrl("https://relay.weilai.info/c/abcdef0123456789/#p=CodeXYZ_123"),
+    { baseUrl: "https://relay.weilai.info/c/abcdef0123456789", code: "CodeXYZ_123" },
+  );
+  assert.equal(coreWsUrl("https://relay.weilai.info/c/abc"), "wss://relay.weilai.info/c/abc/ws/core");
+  assert.equal(extractSessionArg("HC_SESSION=my-test.1 exec herdr-core connect"), "my-test.1");
+  assert.equal(extractSessionArg("exec herdr-core connect --session dev_2"), "dev_2");
+  assert.equal(sanitizeAlias("My MacBook Pro!"), "my-macbook-pro");
+});
+
+test("/ws/core enforces machine role, pipes lossless binary over relay, and cuts off on disable", async () => {
+  const relay = await startMockRelay();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mobile-tunnel-"));
+  const configPath = path.join(dir, "config.json");
+  const peersPath = path.join(dir, "peers.json");
+
+  const adapter = {
+    async getSnapshot() {
+      return { ts: Date.now(), hostName: "mock-mac", needsYou: [], bots: [], terminals: [], groups: [], events: [], schedules: [] };
+    },
+    async readScreen(addr) {
+      return { addr, terminal: null, raw: "", clean: "", lines: [], quickActions: [], updatedAt: Date.now() };
+    },
+    spawnCoreConnect(session) {
+      // Echo binary stdin back unchanged, emit stderr tag with session name, exit 0 on EOF.
+      const script = [
+        `process.stderr.write("SESSION=" + ${JSON.stringify(session || "default")} + "\\n");`,
+        `process.stdin.on("data", (c) => process.stdout.write(c));`,
+        `process.stdin.on("end", () => process.exit(0));`,
+      ].join("");
+      return spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "pipe"] });
+    },
+    startWatcher() {},
+    stopWatcher() {},
+  };
+
+  const srv = createMobileServer({
+    configPath,
+    port: 0,
+    allowMachine: true,
+    config: {
+      version: 1,
+      port: 0,
+      lanEnabled: false,
+      allowMachine: true,
+      relayUrl: relay.url,
+      relayKey: "",
+      connectCode: "tunnel-test-connect-code-1234567890",
+      devices: [],
+    },
+    adapter,
+    enableWatcher: false,
+  });
+  await srv.start();
+
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("relay register timeout")), 5000);
+      if (srv.relayClient.getState().status === "connected") {
+        clearTimeout(t);
+        resolve();
+        return;
+      }
+      srv.relayClient.once("registered", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const localBase = `http://127.0.0.1:${srv.getPort()}`;
+    const status = await fetch(`${localBase}/api/admin/status`).then((r) => r.json());
+    assert.equal(status.allowMachine, true);
+    assert.ok(status.activeMachineInvite?.relayPairUrl);
+    assert.ok(status.activeMachineInvite?.joinCmd);
+
+    // Mobile pairing code must NOT work on /ws/core or runJoin
+    await assert.rejects(
+      () => runJoin({ url: status.activeInvite.relayPairUrl, name: "bad", register: false, peersPath }),
+      /仅限手机/,
+    );
+
+    // Machine pairing code succeeds and saves peer
+    const peer = await runJoin({
+      url: status.activeMachineInvite.relayPairUrl,
+      name: "test-mac",
+      register: false,
+      peersPath,
+    });
+    assert.equal(peer.name, "test-mac");
+
+    // Lossless binary roundtrip (all byte values 0x00..0xFF) over real relay framing
+    const allBytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const outChunks = [];
+    const errChunks = [];
+    stdout.on("data", (c) => outChunks.push(c));
+    stderr.on("data", (c) => errChunks.push(c));
+
+    const tunnelDone = runTunnel({
+      peerName: "test-mac",
+      remoteCmd: "HC_SESSION=lab-1 exec herdr-core connect",
+      peersPath,
+      stdin,
+      stdout,
+      stderr,
+    });
+    stdin.write(allBytes);
+    stdin.end();
+    const exitCode = await tunnelDone;
+
+    assert.equal(exitCode, 0);
+    assert.deepEqual(Buffer.concat(outChunks), allBytes);
+    assert.ok(Buffer.concat(errChunks).toString("utf8").includes("SESSION=lab-1"));
+
+    // Disabling allowMachine rejects subsequent tunnel connections
+    await fetch(`${localBase}/api/admin/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ allowMachine: false }),
+    });
+    await assert.rejects(
+      () =>
+        runTunnel({
+          peerName: "test-mac",
+          peersPath,
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+        }),
+      /未开启|disabled/i,
+    );
+  } finally {
+    await srv.stop();
+    await relay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

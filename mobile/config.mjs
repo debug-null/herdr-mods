@@ -46,6 +46,7 @@ export function defaultConfig() {
     version: 1,
     port: DEFAULT_PORT,
     lanEnabled: false,
+    allowMachine: false,
     relayUrl: "",
     relayKey: "",
     connectCode: randomToken(32),
@@ -80,6 +81,7 @@ export function loadConfig(configPath) {
       version: 1,
       port: Number.isInteger(parsed?.port) && parsed.port > 0 && parsed.port < 65536 ? parsed.port : DEFAULT_PORT,
       lanEnabled: Boolean(parsed?.lanEnabled),
+      allowMachine: Boolean(parsed?.allowMachine),
       relayUrl: typeof parsed?.relayUrl === "string" ? parsed.relayUrl.trim().replace(/\/+$/, "") : "",
       relayKey: typeof parsed?.relayKey === "string" ? parsed.relayKey.trim() : "",
       connectCode:
@@ -123,13 +125,15 @@ export function createInviteStore(ttlMs = DEFAULT_INVITE_TTL_MS) {
     }
   }
 
-  function createInvite(label = "", customTtlMs = ttlMs) {
+  function createInvite(label = "", customTtlMs = ttlMs, kind = "mobile") {
     const now = Date.now();
     purgeExpired(now);
     const code = randomToken(18);
+    const normKind = kind === "machine" ? "machine" : "mobile";
     const entry = {
       code,
       label: String(label || "").slice(0, 64),
+      kind: normKind,
       createdAt: now,
       expiresAt: now + Math.max(1000, customTtlMs),
     };
@@ -137,10 +141,13 @@ export function createInviteStore(ttlMs = DEFAULT_INVITE_TTL_MS) {
     return entry;
   }
 
-  function activeInvite() {
+  function activeInvite(kind = "mobile") {
     purgeExpired();
+    const normKind = kind === "machine" ? "machine" : "mobile";
     let newest = null;
     for (const entry of invites.values()) {
+      const entryKind = entry.kind === "machine" ? "machine" : "mobile";
+      if (entryKind !== normKind) continue;
       if (!newest || entry.createdAt >= newest.createdAt) newest = entry;
     }
     return newest;
@@ -169,12 +176,14 @@ export function createInviteStore(ttlMs = DEFAULT_INVITE_TTL_MS) {
   return { createInvite, activeInvite, consumeInvite, purgeExpired, clear };
 }
 
-export function addDevice(cfg, { name = "手机", ua = "" } = {}, configPath) {
+export function addDevice(cfg, { name = "手机", ua = "", role = "mobile" } = {}, configPath) {
   const deviceToken = randomToken(32);
   const now = Date.now();
+  const normRole = role === "machine" ? "machine" : "mobile";
   const device = {
     id: crypto.randomBytes(8).toString("hex"),
-    name: String(name || "手机").trim().slice(0, 48) || "手机",
+    name: String(name || (normRole === "machine" ? "电脑" : "手机")).trim().slice(0, 48) || (normRole === "machine" ? "电脑" : "手机"),
+    role: normRole,
     tokenHash: sha256Hex(deviceToken),
     createdAt: now,
     lastSeenAt: now,
@@ -209,13 +218,71 @@ export function rotateConnectCode(cfg, configPath) {
 }
 
 export function publicDevices(cfg) {
-  return cfg.devices.map(({ id, name, createdAt, lastSeenAt, ua }) => ({
+  return cfg.devices.map(({ id, name, role, createdAt, lastSeenAt, ua }) => ({
     id,
     name,
+    role: role === "machine" ? "machine" : "mobile",
     createdAt,
     lastSeenAt,
     ua,
   }));
+}
+
+export function resolvePeersPath(override) {
+  if (override) return override;
+  if (process.env.HERDR_MOBILE_PEERS) return process.env.HERDR_MOBILE_PEERS;
+  return path.join(defaultAppHome(), "mobile", "peers.json");
+}
+
+export function loadPeers(peersPath) {
+  const target = resolvePeersPath(peersPath);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+    return {
+      version: 1,
+      peers: Array.isArray(parsed?.peers) ? parsed.peers.filter((p) => p && p.name && p.baseUrl && p.token) : [],
+    };
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { version: 1, peers: [] };
+    throw err;
+  }
+}
+
+export function savePeer(peer, peersPath) {
+  const target = resolvePeersPath(peersPath);
+  const store = loadPeers(target);
+  const idx = store.peers.findIndex((p) => p.name === peer.name);
+  if (idx >= 0) store.peers[idx] = peer;
+  else store.peers.push(peer);
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  try {
+    fs.chmodSync(target, 0o600);
+  } catch {
+    // Ignore on filesystems that don't support chmod.
+  }
+  return peer;
+}
+
+export function getPeer(name, peersPath) {
+  const store = loadPeers(peersPath);
+  return store.peers.find((p) => p.name === name) || null;
+}
+
+export function removePeer(name, peersPath) {
+  const target = resolvePeersPath(peersPath);
+  const store = loadPeers(target);
+  const next = store.peers.filter((p) => p.name !== name);
+  if (next.length === store.peers.length) return false;
+  store.peers = next;
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  return true;
 }
 
 export function getLanIp() {
