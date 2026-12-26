@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, user-scalable=no" />
-  <meta name="theme-color" content="#0D0E12" />
+  <meta name="theme-color" content="#090A0E" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Herdr" />
@@ -13,9 +13,9 @@
   <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="stylesheet" href="./app.css" />
 </head>
-<body>
-  <div id="app" class="app-shell"></div>
-  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+<body class="h-dvh w-full overflow-hidden bg-[#090A0E] text-[#F2F4F8] antialiased selection:bg-[#58A6FF]/30 selection:text-white">
+  <div id="app" class="h-dvh w-full overflow-hidden"></div>
+  <div id="toast-root" class="fixed top-safe left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none px-4 w-full max-w-md" aria-live="polite"></div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

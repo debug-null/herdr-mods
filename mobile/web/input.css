@@ -1,0 +1,126 @@
+@import "tailwindcss";
+@source "./index.html";
+@source "./app.js";
+
+@theme {
+  --color-canvas: #090a0e;
+  --color-rail: #08090c;
+  --color-panel: #0d0f15;
+  --color-surface: #12151e;
+  --color-elevated: #191d28;
+  --color-accent: #58a6ff;
+  --color-blocked: #f87171;
+  --color-working: #fbbf24;
+  --color-done: #34d399;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background-color: #090a0e;
+    color: #f2f4f8;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    overscroll-behavior: none;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.top-safe {
+  top: calc(14px + env(safe-area-inset-top, 0px));
+}
+
+.font-term {
+  font-family: "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+.pair-glow {
+  background-image: radial-gradient(640px 320px at 50% -10%, rgba(88, 166, 255, 0.14), transparent 70%);
+}
+
+/* Slim obsidian scrollbars */
+.thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 9999px;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ANSI terminal colors */
+.ansi-30 { color: #525b70; }
+.ansi-31 { color: #f87171; }
+.ansi-32 { color: #34d399; }
+.ansi-33 { color: #fbbf24; }
+.ansi-34 { color: #60a5fa; }
+.ansi-35 { color: #c084fc; }
+.ansi-36 { color: #22d3ee; }
+.ansi-37 { color: #e2e6f0; }
+.ansi-90 { color: #7c879e; }
+.ansi-91 { color: #fca5a5; }
+.ansi-92 { color: #6ee7b7; }
+.ansi-93 { color: #fde68a; }
+.ansi-94 { color: #93c5fd; }
+.ansi-95 { color: #d8b4fe; }
+.ansi-96 { color: #67e8f9; }
+.ansi-97 { color: #ffffff; }
+.ansi-b { font-weight: 700; }
+.ansi-d { opacity: 0.65; }
+
+.event-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

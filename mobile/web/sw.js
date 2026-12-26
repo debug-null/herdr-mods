@@ -1,4 +1,4 @@
-const CACHE_NAME = "herdr-mobile-shell-v1";
+const CACHE_NAME = "herdr-mobile-shell-v2";
 const SHELL_ASSETS = ["./", "./index.html", "./app.css", "./app.js", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
