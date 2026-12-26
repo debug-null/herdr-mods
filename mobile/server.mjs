@@ -142,6 +142,12 @@ export function createMobileServer(opts = {}) {
   let activeHost = cfg.lanEnabled ? "0.0.0.0" : "127.0.0.1";
 
   const routingToken = () => deriveRoutingToken(cfg.connectCode);
+  const currentNodeId = () => sha256Hex(routingToken()).slice(0, 16);
+  const currentLanUrl = () => {
+    const ip = getLanIp();
+    return cfg.lanEnabled && ip ? `http://${ip}:${activePort}` : "";
+  };
+  const currentRelayBaseUrl = () => (cfg.relayUrl ? `${cfg.relayUrl}/c/${routingToken()}` : "");
 
   const relayClient = new AlmaRelayClient({
     relayUrl: cfg.relayUrl,
@@ -433,7 +439,15 @@ export function createMobileServer(opts = {}) {
           return;
         }
         entry.child = child;
-        socket.send(JSON.stringify({ type: "ready", hostName: os.hostname() }));
+        socket.send(
+          JSON.stringify({
+            type: "ready",
+            hostName: os.hostname(),
+            nodeId: currentNodeId(),
+            lanUrl: currentLanUrl(),
+            relayBaseUrl: currentRelayBaseUrl(),
+          }),
+        );
 
         child.stdout?.on("data", (chunk) => {
           if (socket.isOpen()) socket.send(Buffer.from(chunk));
@@ -545,7 +559,13 @@ export function createMobileServer(opts = {}) {
         client.authTimer = null;
         client.deviceId = device.id;
         touchDevice(device);
-        sendWsJson(client, { type: "authed", deviceId: device.id, hostName: os.hostname() });
+        sendWsJson(client, {
+          type: "authed",
+          deviceId: device.id,
+          hostName: os.hostname(),
+          nodeId: currentNodeId(),
+          lanUrl: currentLanUrl(),
+        });
         try {
           const snap = await adapter.getSnapshot();
           sendWsJson(client, { type: "snapshot", data: snap });
@@ -823,6 +843,7 @@ export function createMobileServer(opts = {}) {
           ok: true,
           service: "herdr-mobile",
           version: PROTOCOL_VERSION,
+          nodeId: currentNodeId(),
           relay: relayClient.getState().status,
         });
         return;
@@ -860,6 +881,9 @@ export function createMobileServer(opts = {}) {
           role: device.role,
           deviceToken,
           hostName: os.hostname(),
+          nodeId: currentNodeId(),
+          lanUrl: currentLanUrl(),
+          relayBaseUrl: currentRelayBaseUrl(),
         });
         return;
       }

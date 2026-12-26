@@ -9,7 +9,8 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { BIN, decodeBinaryFrame, encodeBinaryFrame } from "../mobile/relay_client.mjs";
 import { createMobileServer } from "../mobile/server.mjs";
-import { coreWsUrl, extractSessionArg, parsePairUrl, runJoin, runTunnel, sanitizeAlias } from "../mobile/tunnel.mjs";
+import { coreWsUrl, extractSessionArg, parsePairUrl, probeLanDirect, runJoin, runTunnel, sanitizeAlias } from "../mobile/tunnel.mjs";
+import { getPeer, savePeer } from "../mobile/config.mjs";
 import { attachWebSocketServer } from "../mobile/ws_server.mjs";
 
 const sha256Hex = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -17,6 +18,7 @@ const sha256Hex = (s) => crypto.createHash("sha256").update(s).digest("hex");
 function startMockRelay() {
   const agents = new Map();
   let nextWsId = 1;
+  let coreWsCount = 0;
   const server = http.createServer(async (req, res) => {
     const m = String(req.url || "").match(/^\/c\/([A-Za-z0-9_-]{16,128})(\/.*)?$/);
     if (!m) {
@@ -108,8 +110,10 @@ function startMockRelay() {
       return;
     }
     const wid = `w${nextWsId++}`;
+    const subPath = (m[2] || "/") + urlObj.search;
+    if (subPath.startsWith("/ws/core")) coreWsCount++;
     agent.sockets.set(wid, ws);
-    agent.ws.send(JSON.stringify({ t: "wopen", id: wid, path: (m[2] || "/") + urlObj.search }));
+    agent.ws.send(JSON.stringify({ t: "wopen", id: wid, path: subPath }));
     ws.onMessage((data, isBinary) => {
       if (!agent.ws?.isOpen()) return;
       agent.ws.send(
@@ -126,6 +130,7 @@ function startMockRelay() {
     server.listen(0, "127.0.0.1", () => {
       resolve({
         url: `http://127.0.0.1:${server.address().port}`,
+        getCoreWsCount: () => coreWsCount,
         close: () => {
           wsServer.dispose();
           return new Promise((res) => server.close(() => res()));
@@ -269,6 +274,130 @@ test("/ws/core enforces machine role, pipes lossless binary over relay, and cuts
         }),
       /未开启|disabled/i,
     );
+  } finally {
+    await srv.stop();
+    await relay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runTunnel prefers direct LAN when reachable and falls back to Relay otherwise", async () => {
+  const relay = await startMockRelay();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mobile-lanfirst-"));
+  const configPath = path.join(dir, "config.json");
+  const peersPath = path.join(dir, "peers.json");
+
+  const adapter = {
+    async getSnapshot() {
+      return { ts: Date.now(), hostName: "lan-mac", needsYou: [], bots: [], terminals: [], groups: [], events: [], schedules: [] };
+    },
+    async readScreen(addr) {
+      return { addr, terminal: null, raw: "", clean: "", lines: [], quickActions: [], updatedAt: Date.now() };
+    },
+    spawnCoreConnect() {
+      return spawn(process.execPath, ["-e", 'process.stdin.on("data",(c)=>process.stdout.write(c));process.stdin.on("end",()=>process.exit(0));'], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    },
+    startWatcher() {},
+    stopWatcher() {},
+  };
+
+  const srv = createMobileServer({
+    configPath,
+    port: 0,
+    allowMachine: true,
+    config: {
+      version: 1,
+      port: 0,
+      lanEnabled: false,
+      allowMachine: true,
+      relayUrl: relay.url,
+      relayKey: "",
+      connectCode: "lan-first-connect-code-1234567890",
+      devices: [],
+    },
+    adapter,
+    enableWatcher: false,
+  });
+  await srv.start();
+
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("relay register timeout")), 5000);
+      if (srv.relayClient.getState().status === "connected") {
+        clearTimeout(t);
+        resolve();
+        return;
+      }
+      srv.relayClient.once("registered", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const localBase = `http://127.0.0.1:${srv.getPort()}`;
+    const health = await fetch(`${localBase}/healthz`).then((r) => r.json());
+    assert.ok(health.nodeId && health.nodeId.length === 16);
+
+    // 1. Direct LAN probe succeeds for matching nodeId and rejects mismatched nodeId
+    assert.equal(await probeLanDirect(localBase, health.nodeId, 500), true);
+    assert.equal(await probeLanDirect(localBase, "0000000000000000", 500), false);
+
+    // Pair machine via relay URL
+    const status = await fetch(`${localBase}/api/admin/status`).then((r) => r.json());
+    const peer = await runJoin({
+      url: status.activeMachineInvite.relayPairUrl,
+      name: "lan-peer",
+      register: false,
+      peersPath,
+    });
+    assert.equal(peer.nodeId, health.nodeId);
+
+    // 2. When lanUrl is reachable and nodeId matches, runTunnel bypasses Relay completely!
+    savePeer({ ...peer, lanUrl: localBase }, peersPath);
+    const stdin1 = new PassThrough();
+    const stdout1 = new PassThrough();
+    const out1 = [];
+    stdout1.on("data", (c) => out1.push(c));
+    const t1 = runTunnel({
+      peerName: "lan-peer",
+      peersPath,
+      lanTimeoutMs: 400,
+      stdin: stdin1,
+      stdout: stdout1,
+      stderr: new PassThrough(),
+    });
+    stdin1.write(Buffer.from("DIRECT_LAN"));
+    stdin1.end();
+    assert.equal(await t1, 0);
+    assert.equal(Buffer.concat(out1).toString("utf8"), "DIRECT_LAN");
+    assert.equal(relay.getCoreWsCount(), 0, "LAN-first must not hit relay when LAN is reachable");
+
+    // 3. When lanUrl is unreachable (dead port), runTunnel falls back to Relay and refreshes peers.json
+    const staleLan = "http://127.0.0.1:1";
+    savePeer({ ...peer, lanUrl: staleLan, nodeId: "" }, peersPath);
+    const stdin2 = new PassThrough();
+    const stdout2 = new PassThrough();
+    const out2 = [];
+    stdout2.on("data", (c) => out2.push(c));
+    const t0 = Date.now();
+    const t2 = runTunnel({
+      peerName: "lan-peer",
+      peersPath,
+      lanTimeoutMs: 300,
+      stdin: stdin2,
+      stdout: stdout2,
+      stderr: new PassThrough(),
+    });
+    stdin2.write(Buffer.from("RELAY_FALLBACK"));
+    stdin2.end();
+    assert.equal(await t2, 0);
+    assert.ok(Date.now() - t0 < 2000, "Fallback to Relay should be fast");
+    assert.equal(Buffer.concat(out2).toString("utf8"), "RELAY_FALLBACK");
+    assert.equal(relay.getCoreWsCount(), 1);
+    const refreshed = getPeer("lan-peer", peersPath);
+    assert.equal(refreshed.nodeId, health.nodeId, "ready frame should auto-refresh nodeId in peers.json");
   } finally {
     await srv.stop();
     await relay.close();

@@ -7,6 +7,7 @@ const state = {
   token: "",
   deviceId: "",
   hostName: "",
+  lanUrl: "",
   pairing: false,
   pairError: "",
   wsStatus: "connecting", // connecting | ok | warn
@@ -258,6 +259,7 @@ function connectWs() {
       reconnectAttempt = 0;
       state.wsStatus = "ok";
       if (msg.hostName) state.hostName = msg.hostName;
+      if (typeof msg.lanUrl === "string") state.lanUrl = msg.lanUrl;
       if (state.detail?.addr) {
         sock.send(JSON.stringify({ type: "watch", addr: state.detail.addr }));
       }
@@ -657,6 +659,7 @@ function renderSettingsSheet() {
         </div>
         <div class="meta-tag" style="padding:10px 12px">主机：${escapeHtml(state.hostName || "Mac")}</div>
         <div class="meta-tag" style="padding:10px 12px">通路：${BASE ? "Alma Relay 反向隧道" : "局域网 / 本机直连"}</div>
+        ${BASE && state.lanUrl ? `<button class="secondary-btn" id="btn-switch-lan">切换局域网直连（同 Wi-Fi 更快）</button>` : ""}
         <button class="secondary-btn" id="btn-refresh-now">立即刷新状态</button>
         <button class="secondary-btn" style="color:var(--blocked);border-color:rgba(248,113,113,0.4)" id="btn-unpair">退出配对</button>
       </div>
@@ -974,6 +977,9 @@ function bindSheetEvents() {
     state.showSettings = false;
     state.showSpawn = false;
     render();
+  });
+  document.getElementById("btn-switch-lan")?.addEventListener("click", () => {
+    if (state.lanUrl) location.href = state.lanUrl;
   });
   document.getElementById("btn-refresh-now")?.addEventListener("click", () => {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "refresh" }));

@@ -1,5 +1,7 @@
-// Client-side helpers to join and tunnel `herdr-core connect` over Alma Relay (/ws/core).
+// Client-side helpers to join and tunnel `herdr-core connect` with LAN-first + Relay fallback.
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +11,19 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLI = path.join(__dirname, "herdr-mobile");
 
 const SAFE_SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const DEFAULT_LAN_TIMEOUT_MS = 600;
+
+export function defaultHerdrCoreBin() {
+  if (process.env.HERDR_CORE_BIN) return process.env.HERDR_CORE_BIN;
+  const home = os.homedir();
+  for (const cand of [
+    path.join(home, ".local", "bin", "herdr-core"),
+    path.join(home, ".local", "bin", "hc"),
+  ]) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return "herdr-core";
+}
 
 export function shellQuote(value) {
   return `'${String(value ?? "").replace(/'/g, `'\\''`)}'`;
@@ -62,6 +77,78 @@ export function sanitizeAlias(raw, fallback = "remote-mac") {
   return cleaned || fallback;
 }
 
+export function bypassProxyForHost(hostname) {
+  const host = String(hostname || "").trim();
+  if (!host) return;
+  const current = String(process.env.NO_PROXY || process.env.no_proxy || "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (!current.includes(host)) {
+    current.push(host);
+    const next = current.join(",");
+    process.env.NO_PROXY = next;
+    process.env.no_proxy = next;
+  }
+}
+
+// Pure node:http probe — never routes through HTTP_PROXY/HTTPS_PROXY.
+export function probeLanDirect(lanUrl, expectedNodeId = "", timeoutMs = DEFAULT_LAN_TIMEOUT_MS) {
+  if (!lanUrl) return Promise.resolve(false);
+  let parsed;
+  try {
+    parsed = new URL(lanUrl);
+  } catch {
+    return Promise.resolve(false);
+  }
+  if (parsed.protocol !== "http:") return Promise.resolve(false);
+
+  const healthUrl = new URL(`${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}/healthz`);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const req = http.get(
+      {
+        hostname: healthUrl.hostname,
+        port: healthUrl.port || 80,
+        path: healthUrl.pathname,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          if (res.statusCode !== 200) return finish(false);
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (!data || data.ok !== true || data.service !== "herdr-mobile") return finish(false);
+            if (expectedNodeId && data.nodeId && data.nodeId !== expectedNodeId) return finish(false);
+            if (expectedNodeId && !data.nodeId) return finish(false);
+            finish(true);
+          } catch {
+            finish(false);
+          }
+        });
+        res.on("error", () => finish(false));
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(false);
+    }, Math.max(50, timeoutMs));
+    timer.unref?.();
+
+    req.on("error", () => finish(false));
+  });
+}
+
 export async function runJoin({
   url,
   code = "",
@@ -69,7 +156,7 @@ export async function runJoin({
   register = true,
   replace = false,
   peersPath,
-  herdrCoreBin = "herdr-core",
+  herdrCoreBin = defaultHerdrCoreBin(),
   nodeBin = process.execPath,
   cliScript = DEFAULT_CLI,
 } = {}) {
@@ -87,10 +174,17 @@ export async function runJoin({
     throw new Error("该配对码仅限手机使用，请在目标电脑「手机连接 → 跨电脑 Herdr 互联」生成电脑配对码");
   }
 
+  const isRelayPairUrl = parsed.baseUrl.includes("/c/");
+  const relayUrl = data.relayBaseUrl || (isRelayPairUrl ? parsed.baseUrl : "");
+  const lanUrl = data.lanUrl || (!isRelayPairUrl ? parsed.baseUrl : "");
+
   const alias = sanitizeAlias(name || data.hostName || "remote-mac");
   const peer = {
     name: alias,
-    baseUrl: parsed.baseUrl,
+    baseUrl: relayUrl || parsed.baseUrl,
+    relayUrl,
+    lanUrl,
+    nodeId: data.nodeId || "",
     token: data.deviceToken,
     deviceId: data.deviceId,
     hostName: data.hostName || alias,
@@ -127,37 +221,24 @@ export async function runJoin({
 }
 
 export function listSavedPeers(peersPath) {
-  return loadPeers(peersPath).peers.map(({ name, baseUrl, hostName, addedAt, deviceId }) => ({
+  return loadPeers(peersPath).peers.map(({ name, baseUrl, relayUrl, lanUrl, nodeId, hostName, addedAt, deviceId }) => ({
     name,
     baseUrl,
+    relayUrl: relayUrl || "",
+    lanUrl: lanUrl || "",
+    nodeId: nodeId || "",
     hostName,
     deviceId,
     addedAt,
   }));
 }
 
-export function runTunnel({
-  peerName,
-  remoteCmd = "",
-  peersPath,
-  stdin = process.stdin,
-  stdout = process.stdout,
-  stderr = process.stderr,
-} = {}) {
-  const peer = getPeer(peerName, peersPath);
-  if (!peer) {
-    return Promise.reject(new Error(`未找到已绑定的远程主机 "${peerName}"，请先运行 herdr-mobile join`));
-  }
-
-  const session = extractSessionArg(remoteCmd);
-  const wsUrl = coreWsUrl(peer.baseUrl);
-
+function connectCandidate({ candidateUrl, peer, session, stdin, stdout, stderr, onPeerUpdate, bufferedStdin, isStdinEnded }) {
+  const wsUrl = coreWsUrl(candidateUrl);
   return new Promise((resolve, reject) => {
     let settled = false;
     let ready = false;
     let exitCode = 0;
-    let stdinEnded = false;
-    const pendingStdin = [];
 
     let ws;
     try {
@@ -184,18 +265,8 @@ export function runTunnel({
       } catch {
         // Ignore close errors.
       }
-      if (err) reject(err);
+      if (err) reject(Object.assign(err, { fatal: ready }));
       else resolve(code);
-    };
-
-    const flushStdin = () => {
-      if (!ready || ws.readyState !== WebSocket.OPEN) return;
-      while (pendingStdin.length > 0) {
-        ws.send(pendingStdin.shift());
-      }
-      if (stdinEnded) {
-        ws.send(JSON.stringify({ type: "eof" }));
-      }
     };
 
     const onStdinData = (chunk) => {
@@ -203,12 +274,12 @@ export function runTunnel({
       if (ready && ws.readyState === WebSocket.OPEN) {
         ws.send(buf);
       } else {
-        pendingStdin.push(buf);
+        bufferedStdin.push(buf);
       }
     };
 
     const onStdinEnd = () => {
-      stdinEnded = true;
+      isStdinEnded.value = true;
       if (ready && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "eof" }));
       }
@@ -240,13 +311,22 @@ export function runTunnel({
         if (msg.type === "ready") {
           clearTimeout(authTimer);
           ready = true;
-          flushStdin();
+          onPeerUpdate(msg);
+          while (bufferedStdin.length > 0 && ws.readyState === WebSocket.OPEN) {
+            ws.send(bufferedStdin.shift());
+          }
+          if (isStdinEnded.value && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "eof" }));
+          }
         } else if (msg.type === "stderr" && msg.text) {
           stderr.write(msg.text);
         } else if (msg.type === "error") {
           clearTimeout(authTimer);
-          stderr.write(`herdr-mobile tunnel: ${msg.message || "拒绝连接"}\n`);
-          finish(1, new Error(msg.message || "拒绝连接"));
+          const err = new Error(msg.message || "拒绝连接");
+          // Auth/policy errors must not mask themselves by retrying another URL blindly.
+          err.noFallback = true;
+          stderr.write(`herdr-mobile tunnel: ${err.message}\n`);
+          finish(1, err);
         } else if (msg.type === "exit") {
           exitCode = Number.isInteger(msg.code) ? msg.code : 0;
         }
@@ -264,10 +344,11 @@ export function runTunnel({
       clearTimeout(authTimer);
       if (!ready) {
         const msg = event?.reason || `连接中断 (${event?.code || 1006})`;
-        finish(1, new Error(msg));
+        const err = new Error(msg);
+        if (event?.code === 4403 || event?.code === 4401) err.noFallback = true;
+        finish(1, err);
         return;
       }
-      // Allow any buffered stdout write callback to flush cleanly before resolving.
       if (stdout === process.stdout) {
         setTimeout(() => finish(exitCode), 10);
       } else {
@@ -276,7 +357,114 @@ export function runTunnel({
     });
 
     ws.addEventListener("error", () => {
-      // Close event handles teardown & error reporting.
+      // Close event handles teardown & fallback.
     });
   });
+}
+
+export async function runTunnel({
+  peerName,
+  remoteCmd = "",
+  peersPath,
+  lanTimeoutMs = DEFAULT_LAN_TIMEOUT_MS,
+  stdin = process.stdin,
+  stdout = process.stdout,
+  stderr = process.stderr,
+} = {}) {
+  const peer = getPeer(peerName, peersPath);
+  if (!peer) {
+    throw new Error(`未找到已绑定的远程主机 "${peerName}"，请先运行 herdr-mobile join`);
+  }
+
+  const session = extractSessionArg(remoteCmd);
+  const candidates = [];
+  const seen = new Set();
+  const pushUnique = (u) => {
+    const clean = String(u || "").trim().replace(/\/+$/, "");
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    candidates.push(clean);
+  };
+
+  if (peer.lanUrl) {
+    const lanOk = await probeLanDirect(peer.lanUrl, peer.nodeId || "", lanTimeoutMs);
+    if (lanOk) {
+      try {
+        bypassProxyForHost(new URL(peer.lanUrl).hostname);
+      } catch {
+        // Ignore invalid URL parse.
+      }
+      pushUnique(peer.lanUrl);
+    }
+  }
+  pushUnique(peer.relayUrl);
+  pushUnique(peer.baseUrl);
+  // If no relayUrl exists and LAN probe only timed out transiently, still try baseUrl/lanUrl.
+  if (candidates.length === 0) pushUnique(peer.lanUrl);
+
+  const bufferedStdin = [];
+  const isStdinEnded = { value: false };
+  const onEarlyData = (chunk) => bufferedStdin.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  const onEarlyEnd = () => {
+    isStdinEnded.value = true;
+  };
+  stdin.on("data", onEarlyData);
+  stdin.on("end", onEarlyEnd);
+
+  const onPeerUpdate = (msg) => {
+    const nextLan = typeof msg.lanUrl === "string" ? msg.lanUrl.trim().replace(/\/+$/, "") : peer.lanUrl || "";
+    const nextRelay =
+      typeof msg.relayBaseUrl === "string" && msg.relayBaseUrl
+        ? msg.relayBaseUrl.trim().replace(/\/+$/, "")
+        : peer.relayUrl || "";
+    const nextNodeId = typeof msg.nodeId === "string" && msg.nodeId ? msg.nodeId : peer.nodeId || "";
+    const nextHost = typeof msg.hostName === "string" && msg.hostName ? msg.hostName : peer.hostName;
+    if (
+      nextLan !== (peer.lanUrl || "") ||
+      nextRelay !== (peer.relayUrl || "") ||
+      nextNodeId !== (peer.nodeId || "") ||
+      nextHost !== peer.hostName
+    ) {
+      peer.lanUrl = nextLan;
+      peer.relayUrl = nextRelay;
+      peer.nodeId = nextNodeId;
+      peer.hostName = nextHost;
+      if (nextRelay) peer.baseUrl = nextRelay;
+      try {
+        savePeer(peer, peersPath);
+      } catch {
+        // Never fail a live tunnel if peers.json cannot be refreshed.
+      }
+    }
+  };
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidateUrl = candidates[i];
+    // Detach early capture right before connectCandidate attaches its own listeners.
+    stdin.off("data", onEarlyData);
+    stdin.off("end", onEarlyEnd);
+    try {
+      return await connectCandidate({
+        candidateUrl,
+        peer,
+        session,
+        stdin,
+        stdout,
+        stderr,
+        onPeerUpdate,
+        bufferedStdin,
+        isStdinEnded,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (err?.noFallback || err?.fatal || i === candidates.length - 1) {
+        throw err;
+      }
+      // Re-attach early capture while moving to the next candidate (Relay fallback).
+      stdin.on("data", onEarlyData);
+      stdin.on("end", onEarlyEnd);
+    }
+  }
+  throw lastErr || new Error("没有可用的连接地址");
 }
