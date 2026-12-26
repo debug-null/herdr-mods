@@ -47,6 +47,7 @@ export default class MemoryPanel extends View {
     this.data = null;
     this.loading = true;
     this.busy = false;
+    this.catchupRunning = false;
     this.tab = "memories"; // memories | cards | files | archive
     this.addScope = "project"; // project | global
     this.addDurability = "permanent"; // permanent | temporary
@@ -59,12 +60,49 @@ export default class MemoryPanel extends View {
 
     if (checking()) return;
     this.refresh(cx);
+    // Alma-style wake/startup catch-up for 03:00 Memory Sleep
+    cx.timer.after(5000, (cx) => {
+      if (window()?.visible === false) return;
+      this.maybeCatchupSleep(cx);
+    });
+    cx.timer.every(30 * 60 * 1000, (cx) => {
+      if (window()?.visible === false) return;
+      this.maybeCatchupSleep(cx);
+    });
     cx.timer.every(8000, (cx) => {
       if (window()?.visible === false) return;
       const cwd = activeCwd();
       if (cwd !== this.lastCwd) {
         this.lastCwd = cwd;
         this.refresh(cx);
+      }
+    });
+  }
+
+  maybeCatchupSleep(cx) {
+    if (this.catchupRunning) return;
+    this.catchupRunning = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(
+          this.cliPath(),
+          ["sleep", "--dream", "--trigger", "catchup", "--if-due", "--json"],
+          { timeout: 180000 },
+        );
+        if (r.code !== 0) return;
+        const parsed = JSON.parse(r.stdout || "{}");
+        if (!parsed?.skipped) {
+          const added = Number(parsed?.llm_added || 0);
+          const merged = Number(parsed?.llm_merged || 0);
+          const body = `提炼 +${added} / 合并 ${merged}`;
+          notify({ title: "夜间记忆整理完成", body, level: "info" });
+          await this.refreshNow();
+          cx.notify();
+        }
+      } catch (_e) {
+        // Silent background catch-up; errors are recorded in memory_sleep_runs
+      } finally {
+        this.catchupRunning = false;
       }
     });
   }
@@ -105,7 +143,7 @@ export default class MemoryPanel extends View {
     });
   }
 
-  runCli(cx, args, successMsg, { clearMem = false, clearNote = false } = {}) {
+  runCli(cx, args, successMsg, { clearMem = false, clearNote = false, timeout = 12000 } = {}) {
     if (this.busy) return;
     this.busy = true;
     this.notice = "";
@@ -114,7 +152,7 @@ export default class MemoryPanel extends View {
       cx.notify();
       cx.spawn(async (cx) => {
         try {
-          const r = await exec(this.cliPath(), [...args, "--json"], { timeout: 12000 });
+          const r = await exec(this.cliPath(), [...args, "--json"], { timeout });
           if (r.code !== 0) {
             throw new Error(String(r.stderr || r.stdout || `退出码 ${r.code}`).trim());
           }
@@ -181,6 +219,10 @@ export default class MemoryPanel extends View {
     const totalCards = Number(stats.projectCards?.total || 0);
     const pendingProposals = Number(stats.projectCards?.pendingProposals || 0);
     const archiveCount = Number(stats.archiveCount || 0);
+    const lastSleep = stats.lastSleep || null;
+    const sleepLine = lastSleep
+      ? `上次整理：${shortDate(lastSleep.started_at)} · 去重 ${lastSleep.archived_exact || 0} / 过期 ${lastSleep.archived_expired || 0} / 提炼 +${lastSleep.llm_added || 0} / 合并 ${lastSleep.llm_merged || 0} · 每日 03:00 自动整理`
+      : "每日 03:00 自动整理（错开会自动补跑）";
     const curProject = d?.project || "";
 
     const btn = (id, label, primary, onClick, disabled = false, danger = false) =>
@@ -681,12 +723,14 @@ export default class MemoryPanel extends View {
                       .child(`记忆 ${totalMem} · 卡片 ${totalCards}`),
                   ]),
                   h_flex().gap(5).flex_none().children([
+                    btn("mem-dream", this.busy ? "整理中…" : "做梦", false, (cx) => this.runCli(cx, ["sleep", "--dream"], "已完成夜间记忆整理", { timeout: 180000 }), this.busy),
                     btn("mem-sleep", "整理", false, (cx) => this.runCli(cx, ["sleep"], "已完成记忆整理"), this.busy),
                     btn("mem-refresh", "刷新", false, (cx) => this.refresh(cx), this.busy),
                     btn("mem-dir", "目录", false, (cx) => this.openDir(cx)),
                     btn("mem-full", "全屏", false, () => this.openFullTab()),
                   ]),
                 ]),
+                div().text_size(10).text_color(t.dim).truncate().child(sleepLine),
                 h_flex()
                   .w_full()
                   .p(2)

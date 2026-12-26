@@ -342,6 +342,180 @@ class TestMemoryStore(unittest.TestCase):
         finally:
             bots_db.default_bots_root = orig_default
 
+    def test_scheduled_sleep_catchup_and_backoff(self) -> None:
+        tz = dt.timezone(dt.timedelta(hours=8))
+        # Before 03:00 -> not due
+        due, reason = store.should_run_scheduled_sleep(
+            self.conn,
+            daily_time="03:00",
+            now_local=dt.datetime(2026, 12, 26, 2, 30, tzinfo=tz),
+        )
+        self.assertFalse(due)
+        self.assertEqual(reason, "before_daily_time")
+
+        # Wake catch-up at 09:00 -> due
+        due, reason = store.should_run_scheduled_sleep(
+            self.conn,
+            daily_time="03:00",
+            now_local=dt.datetime(2026, 12, 26, 9, 0, tzinfo=tz),
+        )
+        self.assertTrue(due)
+        self.assertEqual(reason, "due")
+
+        # After 3 failed runs today -> backoff until next calendar day
+        for h in (4, 5, 6):
+            ts = dt.datetime(2026, 12, 26, h, 0, tzinfo=tz).astimezone(dt.timezone.utc)
+            self.conn.execute(
+                "INSERT INTO memory_sleep_runs (id, trigger, status, started_at) VALUES (?, 'scheduled', 'failed', ?)",
+                (f"fail_{h}", store.iso_now(ts)),
+            )
+        self.conn.commit()
+        due, reason = store.should_run_scheduled_sleep(
+            self.conn,
+            daily_time="03:00",
+            now_local=dt.datetime(2026, 12, 26, 9, 0, tzinfo=tz),
+        )
+        self.assertFalse(due)
+        self.assertEqual(reason, "backoff_after_3_failures")
+
+        # Next day at 03:05 -> due again
+        due, reason = store.should_run_scheduled_sleep(
+            self.conn,
+            daily_time="03:00",
+            now_local=dt.datetime(2026, 12, 27, 3, 5, tzinfo=tz),
+        )
+        self.assertTrue(due)
+        self.assertEqual(reason, "due")
+
+        # After a done run on 2026-12-27 -> already_done_today
+        store.sleep_cleanup(
+            self.conn,
+            trigger="scheduled",
+            now=dt.datetime(2026, 12, 27, 3, 5, tzinfo=tz).astimezone(dt.timezone.utc),
+        )
+        due, reason = store.should_run_scheduled_sleep(
+            self.conn,
+            daily_time="03:00",
+            now_local=dt.datetime(2026, 12, 27, 10, 0, tzinfo=tz),
+        )
+        self.assertFalse(due)
+        self.assertEqual(reason, "already_done_today")
+
+    def test_dream_consolidation_add_merge_propose_secret_guard_and_fallback(self) -> None:
+        from memory import dream
+
+        # Verify legacy schema migration adds dream columns cleanly
+        legacy_db = os.path.join(self.tmp.name, "legacy.db")
+        import sqlite3
+
+        lconn = sqlite3.connect(legacy_db)
+        lconn.row_factory = sqlite3.Row
+        lconn.execute(
+            """CREATE TABLE memory_sleep_runs (
+                id TEXT PRIMARY KEY, trigger TEXT NOT NULL, status TEXT NOT NULL,
+                archived_exact INTEGER NOT NULL DEFAULT 0,
+                archived_expired INTEGER NOT NULL DEFAULT 0,
+                purged_archive INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL, finished_at TEXT
+            )"""
+        )
+        lconn.commit()
+        store.init_db(lconn)
+        cols = {r["name"] for r in lconn.execute("PRAGMA table_info(memory_sleep_runs)").fetchall()}
+        for col in ("llm_added", "llm_merged", "llm_proposals", "summary"):
+            self.assertIn(col, cols)
+        lconn.close()
+
+        proj = os.path.join(self.tmp.name, "dream_proj")
+        os.makedirs(proj, exist_ok=True)
+        store.card_set(self.conn, proj, brief="旧定位", focus="旧主线")
+        m1 = store.add_memory(self.conn, "旧规则A：改完跑单测", project=proj, importance=4)
+        m2 = store.add_memory(self.conn, "旧规则B：修改后务必运行单元测试", project=proj, importance=3)
+        store.note_append(self.root, "今日沉淀：改 UI 必须截图实测")
+
+        fake_plan = {
+            "summary": "提炼 1 条新记忆，合并 2 条重复测试规则，提议更新主线",
+            "add": [
+                {"content": "改 UI 必须截图实测", "scope": "global", "importance": 4, "tags": ["qa"]},
+                {"content": "password=supersecret123", "scope": "global", "importance": 5},
+            ],
+            "merge": [
+                {
+                    "keep_id": m1["id"],
+                    "archive_ids": [m2["id"]],
+                    "merged_content": "改完代码必须运行单测验证",
+                    "reason": "语义重复",
+                }
+            ],
+            "card_proposals": [
+                {"project": proj, "focus": "夜间整理上线", "reason": "今日笔记"}
+            ],
+        }
+        raw_reply = f"```json\n{json.dumps(fake_plan, ensure_ascii=False)}\n```"
+
+        # 1) dry_run mutates nothing
+        preview = dream.run_sleep_with_dream(
+            self.conn,
+            self.root,
+            dream=True,
+            dry_run=True,
+            llm_fn=lambda _p: raw_reply,
+            reflections_dir=os.path.join(self.tmp.name, "no_refl"),
+        )
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["plan"]["counts"]["llm_added"], 1)
+        self.assertEqual(len(store.list_memories(self.conn)), 2)
+
+        # 2) real run applies add (rejects secret), reversible merge, and proposal-only card update
+        res = dream.run_sleep_with_dream(
+            self.conn,
+            self.root,
+            trigger="scheduled",
+            dream=True,
+            llm_fn=lambda _p: raw_reply,
+            reflections_dir=os.path.join(self.tmp.name, "no_refl"),
+        )
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["llm_added"], 1)
+        self.assertEqual(res["llm_merged"], 2)  # both old m1 and m2 archived with merged_into survivor
+        self.assertEqual(res["llm_proposals"], 1)
+
+        active_texts = [m["content"] for m in store.list_memories(self.conn)]
+        self.assertIn("改 UI 必须截图实测", active_texts)
+        self.assertIn("改完代码必须运行单测验证", active_texts)
+        self.assertNotIn("password=supersecret123", active_texts)
+
+        # Reversible archive check
+        arch = store.list_archive(self.conn)
+        self.assertEqual(len(arch), 2)
+        self.assertTrue(all(a["reason"] == "llm_merge" and a["merged_into"] for a in arch))
+        self.assertIsNotNone(store.restore_memory(self.conn, m2["id"]))
+
+        # Proposal-only check (confirmed focus remains unchanged)
+        card = store.card_get(self.conn, proj)
+        assert card is not None
+        self.assertEqual(card["focus"], "旧主线")
+        self.assertEqual(card["proposal"]["focus"], "夜间整理上线")
+
+        # 3) LLM failure fallback keeps deterministic sleep status='done' and records llm_error
+        def _boom(_p: str) -> str:
+            raise RuntimeError("cli timeout")
+
+        fb = dream.run_sleep_with_dream(
+            self.conn,
+            self.root,
+            trigger="manual",
+            dream=True,
+            llm_fn=_boom,
+            reflections_dir=os.path.join(self.tmp.name, "no_refl"),
+        )
+        self.assertEqual(fb["status"], "done")
+        self.assertIn("cli timeout", fb["llm_error"])
+        stats = store.memory_stats(self.conn, self.root)
+        self.assertEqual(stats["lastSleep"]["id"], fb["id"])
+        self.assertIn("cli timeout", stats["lastSleep"]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

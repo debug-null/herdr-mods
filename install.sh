@@ -57,9 +57,40 @@ chmod +x "$APP/archive/archive" "$APP/archive/resolve.py"
 cp "$SRC/bots/bot" "$SRC/bots/db.py" "$SRC/bots/templates.py" "$SRC/bots/collab.py" "$SRC/bots/extras.py" "$SRC/bots/RULES.md" "$SRC/bots/AGENTS.md" "$APP/bots/"
 chmod +x "$APP/bots/bot"
 
-echo "==> 同步 memory (Herdr 共享记忆库 / MCP Server)..."
-cp "$SRC/memory/store.py" "$SRC/memory/mcp_server.py" "$SRC/memory/herdr-mem" "$SRC/memory/AGENTS.md" "$APP/memory/"
+echo "==> 同步 memory (Herdr 共享记忆库 / 夜间整理 / MCP Server)..."
+cp "$SRC/memory/store.py" "$SRC/memory/dream.py" "$SRC/memory/mcp_server.py" "$SRC/memory/herdr-mem" "$SRC/memory/AGENTS.md" "$APP/memory/"
 chmod +x "$APP/memory/herdr-mem"
+
+# Seed daily 03:00 Memory Sleep job idempotently (preserve all existing jobs)
+python3 - "$APP/sched/jobs.json" "$HOME/.local/bin/herdr-mem" <<'PY'
+import json, os, sys
+jobs_path, cli_bin = sys.argv[1], sys.argv[2]
+try:
+    with open(jobs_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data.get("jobs"), list):
+        data["jobs"] = []
+except (OSError, ValueError):
+    data = {"jobs": []}
+if not any(j.get("id") == "memory-sleep" for j in data["jobs"] if isinstance(j, dict)):
+    data["jobs"].append({
+        "id": "memory-sleep",
+        "name": "夜间记忆整理",
+        "enabled": True,
+        "schedule": {"cron": "0 3 * * *"},
+        "action": {
+            "type": "exec",
+            "cmd": f"{cli_bin} sleep --dream --trigger scheduled --if-due",
+        },
+        "timeout_sec": 300,
+        "notify": "always",
+    })
+    tmp = f"{jobs_path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, jobs_path)
+PY
 
 echo "==> 同步 mobile (Herdr Mobile / Alma Relay 桥接与 PWA)..."
 rsync -a --exclude='config.json' --exclude='logs' --exclude='.DS_Store' \

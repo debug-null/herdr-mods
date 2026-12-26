@@ -39,6 +39,10 @@ herdr-mem people append <name> "关键协作信息"
 herdr-mem ref link herdr://note/a herdr://doc/spec --label "关联规范"
 herdr-mem ref backlinks herdr://doc/spec
 
+# Nightly Memory Sleep / Dreaming consolidation (auto-scheduled daily at 03:00 with wake catch-up)
+herdr-mem sleep                              # deterministic dedup + TTL expiry + archive purge (0 tokens)
+herdr-mem sleep --dream [--dry-run] [--if-due]  # + headless Claude synthesis, reversible merge & card proposals
+
 # Stdio MCP server exposing 9 memory tools
 herdr-mem mcp
 ```

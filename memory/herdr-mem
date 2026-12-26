@@ -12,6 +12,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import dream  # type: ignore  # noqa: E402
 import mcp_server  # type: ignore  # noqa: E402
 import store  # type: ignore  # noqa: E402
 
@@ -144,9 +145,16 @@ def _main() -> int:
     p_res.add_argument("id")
     p_res.add_argument("--json", action="store_true", dest="sub_json")
 
-    p_sleep = sub.add_parser("sleep", help="执行去重/过期/归档清理")
+    p_sleep = sub.add_parser("sleep", help="执行去重/过期/归档清理（可选 --dream 夜间整理）")
     p_sleep.add_argument("--ttl-days", type=int, default=store.DEFAULT_TTL_DAYS)
     p_sleep.add_argument("--archive-days", type=int, default=store.DEFAULT_ARCHIVE_DAYS)
+    p_sleep.add_argument("--dream", action="store_true", help="启用 headless Claude 夜间提炼/合并/卡片提议")
+    p_sleep.add_argument("--if-due", action="store_true", help="仿 Alma：仅当过点且今日未成功整理时运行")
+    p_sleep.add_argument("--daily-time", default="03:00", help="每日自动整理时间 HH:MM（默认 03:00）")
+    p_sleep.add_argument("--trigger", default="manual", help="触发来源标签（manual/scheduled/catchup）")
+    p_sleep.add_argument("--dry-run", action="store_true", help="仅预览 LLM 整理计划，不写库")
+    p_sleep.add_argument("--model", default=None, help="覆盖 Claude 模型")
+    p_sleep.add_argument("--effort", default="low", choices=("low", "medium", "high"))
     p_sleep.add_argument("--json", action="store_true", dest="sub_json")
 
     # card
@@ -321,7 +329,22 @@ def _main() -> int:
                 raise FileNotFoundError(f"归档中未找到：{args.id}")
             _emit(res, as_json)
         elif args.cmd == "sleep":
-            _emit(store.sleep_cleanup(conn, ttl_days=args.ttl_days, archive_days=args.archive_days), as_json)
+            _emit(
+                dream.run_sleep_with_dream(
+                    conn,
+                    root,
+                    trigger=args.trigger,
+                    dream=args.dream,
+                    if_due=args.if_due,
+                    daily_time=args.daily_time,
+                    ttl_days=args.ttl_days,
+                    archive_days=args.archive_days,
+                    dry_run=args.dry_run,
+                    model=args.model,
+                    effort=args.effort,
+                ),
+                as_json,
+            )
         elif args.cmd == "card":
             if args.action == "ls":
                 _emit(store.card_list(conn), as_json)

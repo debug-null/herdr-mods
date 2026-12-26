@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS memory_sleep_runs (
   archived_exact   INTEGER NOT NULL DEFAULT 0,
   archived_expired INTEGER NOT NULL DEFAULT 0,
   purged_archive   INTEGER NOT NULL DEFAULT 0,
+  llm_added        INTEGER NOT NULL DEFAULT 0,
+  llm_merged       INTEGER NOT NULL DEFAULT 0,
+  llm_proposals    INTEGER NOT NULL DEFAULT 0,
+  summary          TEXT NOT NULL DEFAULT '',
   error            TEXT NOT NULL DEFAULT '',
   started_at       TEXT NOT NULL,
   finished_at      TEXT
@@ -310,6 +314,19 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    existing_cols = {
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(memory_sleep_runs)").fetchall()
+    }
+    migrations = (
+        ("llm_added", "INTEGER NOT NULL DEFAULT 0"),
+        ("llm_merged", "INTEGER NOT NULL DEFAULT 0"),
+        ("llm_proposals", "INTEGER NOT NULL DEFAULT 0"),
+        ("summary", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for col, ddl in migrations:
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE memory_sleep_runs ADD COLUMN {col} {ddl}")
     conn.commit()
 
 
@@ -1186,9 +1203,100 @@ def sleep_cleanup(
         "archived_exact": archived_exact,
         "archived_expired": archived_expired,
         "purged_archive": purged_archive,
+        "llm_added": 0,
+        "llm_merged": 0,
+        "llm_proposals": 0,
+        "summary": "",
         "started_at": started,
         "finished_at": finished,
     }
+
+
+def last_sleep_run(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM memory_sleep_runs ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def should_run_scheduled_sleep(
+    conn: sqlite3.Connection,
+    *,
+    daily_time: str = "03:00",
+    now_local: dt.datetime | None = None,
+) -> tuple[bool, str]:
+    """Alma-style wake catch-up gate: run once per local calendar day after daily_time."""
+    cur = now_local if now_local is not None else dt.datetime.now().astimezone()
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(daily_time or "03:00").strip())
+    if not m:
+        raise ValueError(f"无效的 daily_time 格式（应为 HH:MM）：{daily_time}")
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"无效的 daily_time 时间：{daily_time}")
+
+    if (cur.hour, cur.minute) < (hh, mm):
+        return False, "before_daily_time"
+
+    rows = conn.execute(
+        "SELECT status, started_at FROM memory_sleep_runs ORDER BY started_at DESC LIMIT 40"
+    ).fetchall()
+    cur_utc = cur.astimezone(dt.timezone.utc)
+    failed_today = 0
+    for r in rows:
+        st_dt = parse_iso(r["started_at"])
+        if st_dt is None:
+            continue
+        st_local = st_dt.astimezone(cur.tzinfo)
+        if st_local.date() != cur.date():
+            continue
+        status = str(r["status"] or "")
+        if status == "done":
+            return False, "already_done_today"
+        if status == "running" and (cur_utc - st_dt).total_seconds() < 1800:
+            return False, "already_running"
+        if status == "failed":
+            failed_today += 1
+    if failed_today >= 3:
+        return False, "backoff_after_3_failures"
+    return True, "due"
+
+
+def update_sleep_run_llm(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    llm_added: int = 0,
+    llm_merged: int = 0,
+    llm_proposals: int = 0,
+    summary: str = "",
+    error: str = "",
+) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM memory_sleep_runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        return None
+    prev_err = str(row["error"] or "").strip()
+    new_err = f"{prev_err}; {error}".strip("; ") if error else prev_err
+    with conn:
+        conn.execute(
+            """
+            UPDATE memory_sleep_runs
+            SET llm_added = ?, llm_merged = ?, llm_proposals = ?, summary = ?, error = ?
+            WHERE id = ?
+            """,
+            (
+                int(llm_added),
+                int(llm_merged),
+                int(llm_proposals),
+                str(summary or "").strip(),
+                new_err,
+                run_id,
+            ),
+        )
+    updated = conn.execute("SELECT * FROM memory_sleep_runs WHERE id = ?", (run_id,)).fetchone()
+    return dict(updated) if updated else None
 
 
 # ── Reference Links (1:1 Alma reference_links) ──
@@ -1286,6 +1394,7 @@ def memory_stats(conn: sqlite3.Connection, root: str | None = None) -> dict[str,
         "projectCards": {"total": cards_count, "pendingProposals": pending_proposals},
         "referenceLinks": links_count,
         "sleepRuns": sleep_runs,
+        "lastSleep": last_sleep_run(conn),
         "files": {
             "userBytes": os.path.getsize(paths["user"]) if os.path.isfile(paths["user"]) else 0,
             "memoryBytes": os.path.getsize(paths["memory"]) if os.path.isfile(paths["memory"]) else 0,
