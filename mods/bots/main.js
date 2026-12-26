@@ -3,7 +3,7 @@
 // "new bot" and "import from Orca" dialogs.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import {
   agents,
   appHome,
@@ -17,6 +17,7 @@ import {
   nextCommand,
   notify,
   openOverlay,
+  panes,
   props,
   run,
   setShared,
@@ -50,10 +51,10 @@ function shQuote(val) {
   return `'${String(val ?? "").replace(/'/g, `'\\''`)}'`;
 }
 
-async function runBotCli(subargs, stdinText = null) {
+async function runBotCli(subargs, stdinText = null, timeout = 20000) {
   const argvPart = ["python3", BOT_CLI(), ...subargs].map(shQuote).join(" ");
   const cmd = stdinText !== null ? `printf %s ${shQuote(stdinText)} | ${argvPart}` : argvPart;
-  const r = await exec("sh", ["-lc", cmd], { timeout: 20000 });
+  const r = await exec("sh", ["-lc", cmd], { timeout });
   if (r.code !== 0) {
     throw new Error((r.stderr || r.stdout || "").trim() || `herdr-bot exit ${r.code}`);
   }
@@ -78,12 +79,15 @@ function renderBotAvatar(avatar, size, t, accent = t.accent, radius = 9) {
     return div()
       .size(size)
       .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
       .rounded(radius)
       .overflow_hidden()
-      .bg(t.surface)
+      .bg(t.raised)
       .border_1()
-      .border_color(t.border)
-      .child(image(mp).w(size - 2).h(size - 2).rounded(radius - 1));
+      .border_color(hexWithAlpha(accent, "78"))
+      .child(image(mp).w(size - 6).h(size - 6).rounded(Math.max(3, radius - 3)));
   }
   return div()
     .size(size)
@@ -99,21 +103,6 @@ function renderBotAvatar(avatar, size, t, accent = t.accent, radius = 9) {
 }
 
 function renderOverlayAvatar(avatar, size, t, accent = t.accent, radius = 8) {
-  const mp = mascotPath(avatar);
-  if (mp) {
-    return div()
-      .size(size)
-      .flex_none()
-      .flex()
-      .items_center()
-      .justify_center()
-      .rounded(radius)
-      .overflow_hidden()
-      .bg(hexWithAlpha(accent, "22"))
-      .border_1()
-      .border_color(hexWithAlpha(accent, "48"))
-      .child(svg("mods/bots/icons/bot.svg").size(Math.round(size * 0.55)).text_color(accent));
-  }
   return renderBotAvatar(avatar, size, t, accent, radius);
 }
 
@@ -138,9 +127,84 @@ export default class BotsShelfView extends View {
       return;
     }
 
+    if (this.mode === "spawn") {
+      this.handle = cx.focus_handle();
+      this.spawnBot = {
+        id: p.botId,
+        name: p.botName || p.botId,
+        agent: p.botAgent || "opencode",
+        avatar: p.botAvatar || "bot",
+        color: p.botColor || BOT_PALETTE[0],
+      };
+      const botSpaceIds = new Set(Object.values(shared(BOTS_SPACES_KEY) || {}));
+      const allPanes = panes();
+      const seenFolders = new Set();
+      this.spawnProjects = [];
+      let activeProjectFolder = "";
+      for (const s of spaces()) {
+        if (s.machine || botSpaceIds.has(s.id)) continue;
+        const tabIds = new Set((s.tabs || []).map((tb) => tb.id));
+        const folder = (allPanes.find((pn) => tabIds.has(pn.tab) && pn.cwd)?.cwd || s.folder || "").trim();
+        if (!folder) continue;
+        if (s.active && !activeProjectFolder) activeProjectFolder = folder;
+        if (seenFolders.has(folder)) continue;
+        seenFolders.add(folder);
+        this.spawnProjects.push({ name: s.name || folder.split("/").pop(), folder });
+      }
+      const defaultCwd = activeProjectFolder || this.spawnProjects[0]?.folder || "";
+      this.spawnWrite = false;
+      this.spawnAgent = "";
+      this.spawnIncludeMemory = true;
+      this.spawning = false;
+      this.shown = false;
+      this.spawnFocus = null;
+      this.spawnCwdInput = InputState.new({ placeholder: "/项目绝对路径", value: defaultCwd });
+      this.spawnTitleInput = InputState.new({ placeholder: "短标题（留空自动从任务提取）" });
+      this.spawnTaskInput = TextareaState.new({ placeholder: "写清目标、范围和验收标准；支线看不到主对话", rows: 5 });
+      for (const [key, st] of [
+        ["cwd", this.spawnCwdInput],
+        ["title", this.spawnTitleInput],
+        ["task", this.spawnTaskInput],
+      ]) {
+        st.on("focus", (_e, cx) => {
+          this.spawnFocus = key;
+          cx.notify();
+        });
+        st.on("blur", (_e, cx) => {
+          if (this.spawnFocus === key) this.spawnFocus = null;
+          cx.notify();
+        });
+      }
+      this.spawnCwdInput.on("change", (_e, cx) => cx.notify());
+      this.spawnTaskInput.on("change", (_e, cx) => cx.notify());
+      if (checking()) return;
+      this.handle.focus();
+      cx.timer.after(16, (cx) => {
+        this.shown = true;
+        cx.notify();
+      });
+      cx.timer.after(45, () => this.spawnTaskInput?.focus());
+      return;
+    }
+
     if (this.mode === "import") {
       this.handle = cx.focus_handle();
       this.orcaBots = [];
+      this.orcaQuery = "";
+      this.orcaSearchFocused = false;
+      this.orcaSearchInput = InputState.new({ placeholder: "筛选名称、ID 或 Agent…" });
+      this.orcaSearchInput.on("focus", (_e, cx) => {
+        this.orcaSearchFocused = true;
+        cx.notify();
+      });
+      this.orcaSearchInput.on("blur", (_e, cx) => {
+        this.orcaSearchFocused = false;
+        cx.notify();
+      });
+      this.orcaSearchInput.on("change", (_e, cx) => {
+        this.orcaQuery = this.orcaSearchInput.value();
+        cx.notify();
+      });
       this.loadingOrca = true;
       this.orcaError = null;
       this.importingId = null;
@@ -216,19 +280,20 @@ export default class BotsShelfView extends View {
     this.hot = null;
     this.opening = null;
     this._seenVer = -1;
-    this._lastPx = -1;
+    this._appliedPx = null;
+    this._manualPx = Number(localStorage.getItem("bots.shelf.manualPx") || 0) || null;
     this.shelfOpen = localStorage.getItem("bots.shelf.open") !== "false";
     if (checking()) return;
 
     this.loadBundle(cx, false);
-    cx.timer.every(600, (cx) => {
+    cx.timer.every(300, (cx) => {
       const ver = shared(BOTS_VERSION_KEY) || 0;
       if (ver !== this._seenVer) {
         this._seenVer = ver;
         this.loadBundle(cx, false);
       }
       this.publishSpaces();
-      this.syncShelfHeight();
+      this.syncShelfHeight(cx);
     });
     // Minutes on side tasks, and the session each bot would resume.
     cx.timer.every(30000, (cx) => cx.notify());
@@ -243,7 +308,10 @@ export default class BotsShelfView extends View {
       try {
         const data = await runBotCli(["bundle", "--json"]);
         if (isModal) this.templates = data.templates || [];
-        else this.bots = data.bots || [];
+        else {
+          this.bots = data.bots || [];
+          this.loadError = null;
+        }
         cx.notify();
       } catch (e) {
         if (!isModal && !this.bots.length) this.loadError = String(e?.message || e);
@@ -262,23 +330,65 @@ export default class BotsShelfView extends View {
     if (JSON.stringify(shared(BOTS_SPACES_KEY) ?? {}) !== JSON.stringify(map)) setShared(BOTS_SPACES_KEY, map);
   }
 
-  syncShelfHeight() {
+  syncShelfHeight(cx = null) {
     if (this.mode !== "shelf" || checking()) return;
     const node = findNode(layout(), SHELF_NODE_ID);
+    if (!node) return;
+    const livePx = Number(node.size?.px || 0);
+    if (isSidebarNarrow()) {
+      if (this._appliedPx !== SHELF.header && (!livePx || Math.abs(livePx - SHELF.header) > 1)) {
+        this._appliedPx = SHELF.header;
+        run("layout.resize", { id: SHELF_NODE_ID, px: SHELF.header });
+      }
+      return;
+    }
+    if (this._appliedPx !== null && livePx > 0 && Math.abs(livePx - this._appliedPx) > 3) {
+      this._appliedPx = livePx;
+      if (livePx <= SHELF.header + 8) {
+        this.shelfOpen = false;
+        localStorage.setItem("bots.shelf.open", "false");
+      } else {
+        this.shelfOpen = true;
+        this._manualPx = Math.round(livePx);
+        localStorage.setItem("bots.shelf.open", "true");
+        localStorage.setItem("bots.shelf.manualPx", String(this._manualPx));
+      }
+      cx?.notify();
+      return;
+    }
     const all = terminals();
-    const px = shelfHeight({
-      open: this.shelfOpen,
-      narrow: isSidebarNarrow(),
-      taskCounts: this.bots.map((bot) => botView(bot, { terminals: all }).tasks.length),
-    });
-    if (node && this._lastPx !== px && node.size?.px !== px) run("layout.resize", { id: SHELF_NODE_ID, px });
-    this._lastPx = px;
+    const wantPx = !this.shelfOpen
+      ? SHELF.header
+      : this._manualPx && this._manualPx > SHELF.header + 8
+        ? this._manualPx
+        : shelfHeight({
+            open: true,
+            narrow: false,
+            taskCounts: this.bots.map((bot) => botView(bot, { terminals: all }).tasks.length),
+          });
+    if (this._appliedPx !== wantPx && (!livePx || Math.abs(livePx - wantPx) > 1)) {
+      this._appliedPx = wantPx;
+      run("layout.resize", { id: SHELF_NODE_ID, px: wantPx });
+    }
   }
 
   handleCommand(raw, cx) {
     const cmd = String(raw || "").trim();
-    if (cmd === "bump") this.loadBundle(cx, false);
-    else if (cmd === "new") this.openCreateModal();
+    const tabMatch = /^tab-(now|tools|self|settings)$/.exec(cmd);
+    const spawnId = /^spawn-(.+)$/.exec(cmd)?.[1];
+    if (tabMatch) {
+      setShared("bots.inspector.tab", { tab: tabMatch[1], at: Date.now() });
+      run("layout.select", { stack: "panel-body", child: "bot-inspector" });
+      run("layout.show", { id: "panel" });
+    } else if (spawnId) {
+      const bot = this.bots.find((b) => b.id === spawnId);
+      if (bot && !bot.machine) this.openSpawnModal(bot);
+    } else if (cmd === "bump") {
+      const now = Date.now();
+      this._seenVer = now;
+      setShared(BOTS_VERSION_KEY, now);
+      this.loadBundle(cx, false);
+    } else if (cmd === "new") this.openCreateModal();
     else if (cmd === "import") this.openImportModal();
     else if (cmd === "open" || cmd === "") {
       const all = terminals();
@@ -340,8 +450,80 @@ export default class BotsShelfView extends View {
     if (!this.bots.length) return this.openCreateModal();
     this.shelfOpen = !this.shelfOpen;
     localStorage.setItem("bots.shelf.open", String(this.shelfOpen));
-    this.syncShelfHeight();
+    this._appliedPx = null;
+    this.syncShelfHeight(cx);
     cx.notify();
+  }
+
+  openSpawnModal(bot) {
+    if (!bot || bot.machine) return;
+    if (this._spawnOverlayId) {
+      closeOverlay(this._spawnOverlayId);
+      this._spawnOverlayId = null;
+    }
+    this._spawnOverlayId = openOverlay({
+      mod: "bots",
+      kind: "dialog",
+      frame: "none",
+      width: 548,
+      height: 556,
+      props: {
+        mode: "spawn",
+        botId: bot.id,
+        botName: bot.name,
+        botAgent: bot.agent,
+        botAvatar: bot.avatar,
+        botColor: bot.color,
+      },
+    });
+  }
+
+  submitSpawn(cx) {
+    if (this.spawning) return;
+    const cwd = (this.spawnCwdInput?.value() || "").trim();
+    const title = (this.spawnTitleInput?.value() || "").trim();
+    const task = (this.spawnTaskInput?.value() || "").trim();
+    if (!cwd) return this.spawnCwdInput?.focus();
+    if (!task) return this.spawnTaskInput?.focus();
+
+    this.spawning = true;
+    cx.notify();
+    const args = [
+      "spawn",
+      "--owner",
+      this.spawnBot.id,
+      "--cwd",
+      cwd,
+      ...(title ? ["--title", title] : []),
+      ...(this.spawnWrite ? ["--write"] : []),
+      ...(this.spawnAgent ? ["--agent", this.spawnAgent] : []),
+      ...(!this.spawnIncludeMemory ? ["--no-memory"] : []),
+      "-",
+    ];
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runBotCli(args, task, 60000);
+        setShared(BOTS_VERSION_KEY, Date.now());
+        const ov = props()?.overlay;
+        if (ov) closeOverlay(ov);
+        notify({
+          title: `已派出支线「${res?.title || title || "支线"}」`,
+          body: `${this.spawnBot.name} · ${this.spawnWrite ? "允许改代码" : "只读"}`,
+          level: "success",
+          timeout: 3000,
+        });
+        if (res?.terminal) run("agent.focus", { terminal: res.terminal });
+      } catch (e) {
+        this.spawning = false;
+        notify({
+          title: "派发支线失败",
+          body: String(e?.message || e).replace(/^herdr-bot:\s*/, ""),
+          level: "error",
+          timeout: 6000,
+        });
+        cx.notify();
+      }
+    });
   }
 
   openCreateModal() {
@@ -353,8 +535,8 @@ export default class BotsShelfView extends View {
       mod: "bots",
       kind: "dialog",
       frame: "none",
-      width: 536,
-      height: 496,
+      width: 544,
+      height: 616,
       props: { mode: "create" },
     });
   }
@@ -368,8 +550,8 @@ export default class BotsShelfView extends View {
       mod: "bots",
       kind: "dialog",
       frame: "none",
-      width: 520,
-      height: 470,
+      width: 540,
+      height: 548,
       props: { mode: "import" },
     });
   }
@@ -511,24 +693,400 @@ export default class BotsShelfView extends View {
     });
   }
 
+  renderSpawnModal() {
+    const t = theme();
+    const bot = this.spawnBot;
+    const accent = bot.color || t.accent;
+    const botAgentLabel = BOT_AGENT_CATALOG.find((a) => a.id === bot.agent)?.name || bot.agent;
+    const cwdVal = (this.spawnCwdInput?.value() || "").trim();
+    const taskVal = (this.spawnTaskInput?.value() || "").trim();
+    const canSubmit = Boolean(cwdVal && taskVal && !this.spawning);
+
+    const modeBtn = (id, label, on, danger = false, onClick) =>
+      div()
+        .id(id)
+        .flex_1()
+        .h(30)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(7)
+        .cursor_pointer()
+        .text_size(12)
+        .border_1()
+        .when(on, (el) =>
+          el
+            .bg(hexWithAlpha(danger ? t.blocked : t.accent, "1E"))
+            .border_color(danger ? hexWithAlpha(t.blocked, "80") : hexWithAlpha(t.accent, "99"))
+            .text_color(danger ? t.blocked : t.foreground)
+            .font_medium(),
+        )
+        .when(!on, (el) =>
+          el
+            .bg(t.surface)
+            .border_color(t.border)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)),
+        )
+        .on_click((_e, cx) => {
+          onClick();
+          cx.notify();
+        })
+        .child(label);
+
+    const agentChoices = [
+      { id: "", name: `跟随${bot.name} (${botAgentLabel})`, icon: null, tint: false },
+      ...BOT_AGENT_CATALOG,
+    ];
+
+    const card = v_flex()
+      .id("bot-spawn-card")
+      .relative()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .rounded(13)
+      .bg(t.popover)
+      .border_1()
+      .border_color(t.border)
+      .overflow_hidden()
+      .shadow_lg()
+      .text_color(t.foreground)
+      .text_size(12.5)
+      .top(this.shown ? 0 : 7)
+      .opacity(this.shown ? 1 : 0)
+      .transition("opacity", { duration: 160, easing: "ease-out" })
+      .spring("top", { response: 170, damping: 0.9 })
+      .child(
+        h_flex()
+          .px(18)
+          .pt(14)
+          .pb(11)
+          .items_center()
+          .justify_between()
+          .border_b(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .gap(9)
+              .items_center()
+              .child(renderBotAvatar(bot.avatar, 28, t, accent, 8))
+              .child(div().text_size(14.5).font_semibold().child(`给「${bot.name}」派支线`)),
+          )
+          .child(
+            div()
+              .id("bot-spawn-close")
+              .size(24)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .cursor_pointer()
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => {
+                const ov = props()?.overlay;
+                if (ov) closeOverlay(ov);
+              })
+              .child(svg("mods/workspace-chrome/x.svg").size(12)),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .px(18)
+          .py(12)
+          .gap(11)
+          .overflow_y_scrollbar()
+          .child(
+            v_flex()
+              .gap(5)
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("项目目录"))
+              .when(this.spawnProjects.length > 0, (el) =>
+                el.child(
+                  h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(5)
+                    .children(
+                      this.spawnProjects.map((pr, idx) => {
+                        const on = cwdVal === pr.folder;
+                        return div()
+                          .id(`spj-${idx}`)
+                          .h(25)
+                          .px(8)
+                          .flex()
+                          .items_center()
+                          .rounded(6)
+                          .cursor_pointer()
+                          .border_1()
+                          .border_color(on ? accent : t.border)
+                          .bg(on ? hexWithAlpha(accent, "1A") : t.surface)
+                          .text_size(11.5)
+                          .text_color(on ? t.foreground : t.muted)
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) => {
+                            this.spawnCwdInput.set_value(pr.folder);
+                            cx.notify();
+                          })
+                          .child(pr.name);
+                      }),
+                    ),
+                ),
+              )
+              .child(
+                h_flex()
+                  .h(32)
+                  .px(10)
+                  .items_center()
+                  .rounded(8)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(this.spawnFocus === "cwd" ? t.accent : t.input)
+                  .child(
+                    Input.new(this.spawnCwdInput)
+                      .flex_1()
+                      .min_w(0)
+                      .h_full()
+                      .font_family(settings().font_family ?? "JetBrains Mono")
+                      .text_size(12)
+                      .text_color(t.foreground),
+                  ),
+              ),
+          )
+          .child(
+            v_flex()
+              .gap(5)
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("任务说明"))
+              .child(
+                h_flex()
+                  .h(31)
+                  .px(10)
+                  .items_center()
+                  .rounded(8)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(this.spawnFocus === "title" ? t.accent : t.input)
+                  .child(
+                    Input.new(this.spawnTitleInput)
+                      .flex_1()
+                      .min_w(0)
+                      .h_full()
+                      .text_size(12)
+                      .text_color(t.foreground),
+                  ),
+              )
+              .child(
+                div()
+                  .w_full()
+                  .rounded(8)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(this.spawnFocus === "task" ? t.accent : t.input)
+                  .child(
+                    Textarea.new(this.spawnTaskInput)
+                      .w_full()
+                      .h(108)
+                      .px(10)
+                      .py(8)
+                      .text_size(12.5)
+                      .text_color(t.foreground),
+                  ),
+              ),
+          )
+          .child(
+            v_flex()
+              .gap(5)
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("权限"))
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(7)
+                  .child(modeBtn("spawn-ro", "只读排查", !this.spawnWrite, false, () => (this.spawnWrite = false)))
+                  .child(modeBtn("spawn-rw", "允许改代码 (--write)", this.spawnWrite, true, () => (this.spawnWrite = true))),
+              ),
+          )
+          .child(
+            v_flex()
+              .gap(5)
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("执行 Agent"))
+              .child(
+                h_flex()
+                  .w_full()
+                  .flex_wrap()
+                  .gap(5)
+                  .children(
+                    agentChoices.map((ag) => {
+                      const on = this.spawnAgent === ag.id;
+                      return h_flex()
+                        .id(`sag-${ag.id || "auto"}`)
+                        .h(27)
+                        .px(9)
+                        .gap(5)
+                        .items_center()
+                        .rounded(7)
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(on ? accent : t.border)
+                        .bg(on ? hexWithAlpha(accent, "1A") : t.surface)
+                        .text_size(11.5)
+                        .text_color(on ? t.foreground : t.muted)
+                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        .on_click((_e, cx) => {
+                          this.spawnAgent = ag.id;
+                          cx.notify();
+                        })
+                        .when(Boolean(ag.icon), (el) =>
+                          el.child(
+                            ag.tint
+                              ? svg(ag.icon).size(12.5).text_color(on ? t.foreground : t.muted)
+                              : image(ag.icon).w(12.5).h(12.5),
+                          ),
+                        )
+                        .child(ag.name);
+                    }),
+                  ),
+              ),
+          ),
+      )
+      .child(
+        h_flex()
+          .h(48)
+          .px(18)
+          .items_center()
+          .justify_between()
+          .border_t(1)
+          .border_color(t.border)
+          .bg(t.chrome)
+          .child(
+            h_flex()
+              .id("spawn-mem-toggle")
+              .h(26)
+              .px(8)
+              .gap(6)
+              .items_center()
+              .rounded(6)
+              .cursor_pointer()
+              .border_1()
+              .border_color(this.spawnIncludeMemory ? hexWithAlpha(accent, "70") : t.border)
+              .bg(this.spawnIncludeMemory ? hexWithAlpha(accent, "14") : t.surface)
+              .text_size(11.5)
+              .text_color(this.spawnIncludeMemory ? t.foreground : t.muted)
+              .on_click((_e, cx) => {
+                this.spawnIncludeMemory = !this.spawnIncludeMemory;
+                cx.notify();
+              })
+              .child(
+                div()
+                  .size(12)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(3)
+                  .border_1()
+                  .border_color(this.spawnIncludeMemory ? accent : t.input)
+                  .bg(this.spawnIncludeMemory ? accent : "#00000000")
+                  .when(this.spawnIncludeMemory, (el) =>
+                    el.child(svg("mods/bots/icons/check.svg").size(9).text_color("#ffffff")),
+                  ),
+              )
+              .child("附带记忆规则"),
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .child(
+                h_flex()
+                  .id("bot-spawn-cancel")
+                  .h(30)
+                  .px(12)
+                  .items_center()
+                  .rounded(7)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .text_size(12)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click(() => {
+                    const ov = props()?.overlay;
+                    if (ov) closeOverlay(ov);
+                  })
+                  .child("取消"),
+              )
+              .child(
+                h_flex()
+                  .id("bot-spawn-submit")
+                  .h(30)
+                  .px(14)
+                  .items_center()
+                  .rounded(7)
+                  .bg(canSubmit ? t.solid : t.raised)
+                  .text_color(canSubmit ? t.solid_foreground : t.dim)
+                  .text_size(12)
+                  .font_medium()
+                  .when(canSubmit, (el) =>
+                    el
+                      .cursor_pointer()
+                      .hover((s) => s.opacity(0.9))
+                      .on_click((_e, cx) => this.submitSpawn(cx)),
+                  )
+                  .when(!canSubmit, (el) => el.opacity(0.6))
+                  .child(this.spawning ? "正在派出…" : "派出支线"),
+              ),
+          ),
+      );
+
+    return v_flex()
+      .id("bot-spawn-overlay")
+      .track_focus(this.handle)
+      .size_full()
+      .p(8)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          const ov = props()?.overlay;
+          if (ov) closeOverlay(ov);
+        } else if (e.keystroke === "cmd-enter") {
+          cx.stop_propagation();
+          this.submitSpawn(cx);
+        }
+      })
+      .child(card);
+  }
+
   // ---------- Import from ~/.orca/bots Modal Render ----------
 
   renderImportModal() {
     const t = theme();
-    const rows = this.orcaBots.map((item) => {
+    const totalCount = this.orcaBots.length;
+    const importedCount = this.orcaBots.filter((x) => Boolean(x.imported_bot_id)).length;
+    const unimportedCount = totalCount - importedCount;
+    const canImportAll = !this.loadingOrca && !this.importingAll && unimportedCount > 0;
+    const q = String(this.orcaQuery || "").trim().toLowerCase();
+    const sorted = [...this.orcaBots]
+      .sort((a, b) => {
+        const ai = a.imported_bot_id ? 1 : 0;
+        const bi = b.imported_bot_id ? 1 : 0;
+        if (ai !== bi) return ai - bi;
+        return String(a.id || "").localeCompare(String(b.id || ""), undefined, { numeric: true });
+      })
+      .filter((item) => {
+        if (!q) return true;
+        return `${item.name || ""} ${item.id || ""} ${item.agent || ""}`.toLowerCase().includes(q);
+      });
+    const rows = sorted.map((item) => {
       const importing = this.importingId === item.id;
       const importedId = item.imported_bot_id;
       const busy = importing || this.importingAll;
-      const label = importing
-        ? "导入中…"
-        : importedId
-          ? "重新同步"
-          : "导入";
+      const label = importing ? "导入中…" : importedId ? "重新同步" : "导入";
       return h_flex()
         .id(`orca-item-${item.id}`)
+        .flex_none()
         .px(10)
         .py(8)
-        .gap(9)
+        .gap(10)
         .rounded(9)
         .bg(t.surface)
         .border_1()
@@ -545,9 +1103,9 @@ export default class BotsShelfView extends View {
                 .gap(6)
                 .items_center()
                 .child(div().font_semibold().text_size(12.5).text_color(t.foreground).truncate().child(item.name))
-                .child(div().text_size(10.5).text_color(t.dim).child(item.id))
                 .child(
                   div()
+                    .flex_none()
                     .px(5)
                     .py(0.5)
                     .rounded(4)
@@ -557,12 +1115,21 @@ export default class BotsShelfView extends View {
                     .text_size(10)
                     .text_color(t.muted)
                     .child(item.agent || "opencode"),
+                )
+                .child(
+                  div()
+                    .min_w(0)
+                    .truncate()
+                    .font_family(settings().font_family ?? "JetBrains Mono")
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child(item.id),
                 ),
             )
             .child(
               div()
                 .text_size(11)
-                .text_color(t.dim)
+                .text_color(t.muted)
                 .truncate()
                 .child(
                   `${(item.skills || []).length ? `${(item.skills || []).length} 个技能 · ` : ""}${
@@ -576,10 +1143,11 @@ export default class BotsShelfView extends View {
         .when(Boolean(importedId), (el) =>
           el.child(
             div()
-              .px(7)
-              .py(2)
+              .flex_none()
+              .px(6)
+              .py(1.5)
               .rounded(99)
-              .bg(hexWithAlpha(t.done || "#10B981", "20"))
+              .bg(hexWithAlpha(t.done || "#10B981", "1E"))
               .text_size(10.5)
               .font_medium()
               .text_color(t.done || "#10B981")
@@ -589,24 +1157,24 @@ export default class BotsShelfView extends View {
         .child(
           h_flex()
             .id(`orca-import-${item.id}`)
-            .h(28)
+            .h(27)
             .px(10)
             .flex_none()
             .items_center()
             .rounded(7)
-            .bg(importedId ? t.raised : t.solid)
-            .text_color(importedId ? t.muted : t.solid_foreground)
+            .bg(t.raised)
+            .text_color(importedId ? t.muted : t.foreground)
             .border_1()
-            .border_color(importedId ? t.border : t.solid)
+            .border_color(t.border)
             .text_size(11.5)
             .font_medium()
-            .cursor_pointer()
             .when(!busy, (el) =>
               el
-                .hover((s) => s.opacity(0.9))
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).border_color(t.input))
                 .on_click((_e, cx) => this.importOrcaItem(item, cx, Boolean(importedId))),
             )
-            .when(busy, (el) => el.opacity(0.6))
+            .when(busy, (el) => el.opacity(0.55))
             .child(label),
         );
     });
@@ -661,6 +1229,7 @@ export default class BotsShelfView extends View {
               .min_h(0)
               .gap(6)
               .overflow_y_scrollbar()
+              .mode("always")
               .children(rows);
 
     const card = v_flex()
@@ -734,45 +1303,53 @@ export default class BotsShelfView extends View {
           .child(
             div()
               .text_size(11.5)
-              .text_color(t.dim)
-              .child(
-                "读取 ~/.orca/bots 下已有的 Bot，复制其 SOUL.md、MEMORY.md、memory/ 与 skills/ 到 ~/.config/herdr-app/bots/；绝不改动 Orca 原目录。",
-              ),
+              .text_color(t.muted)
+              .child("复制人设、记忆与技能到 Herdr，绝不改动 ~/.orca/bots 原目录。"),
+          )
+          .when(!this.loadingOrca && !this.orcaError && totalCount > 0, (el) =>
+            el.child(
+              h_flex()
+                .h(30)
+                .px(10)
+                .items_center()
+                .rounded(8)
+                .bg(t.background)
+                .border_1()
+                .border_color(this.orcaSearchFocused ? t.accent : t.input)
+                .child(
+                  Input.new(this.orcaSearchInput)
+                    .flex_1()
+                    .min_w(0)
+                    .h_full()
+                    .text_size(12)
+                    .text_color(t.foreground),
+                ),
+            ),
           )
           .child(body),
       )
       .child(
         h_flex()
-          .h(46)
+          .h(48)
           .px(18)
           .items_center()
           .justify_between()
           .border_t(1)
           .border_color(t.border)
           .bg(t.chrome)
-          .child(div().text_size(11).text_color(t.dim).child(rows.length ? `共 ${rows.length} 个 Orca Bot` : ""))
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .child(
+                totalCount
+                  ? `共 ${totalCount} 个${importedCount ? ` · 已导入 ${importedCount}` : ""}${unimportedCount ? ` · 待导入 ${unimportedCount}` : ""}`
+                  : "",
+              ),
+          )
           .child(
             h_flex()
               .gap(8)
-              .child(
-                h_flex()
-                  .id("orca-import-all-btn")
-                  .h(30)
-                  .px(11)
-                  .items_center()
-                  .rounded(7)
-                  .border_1()
-                  .border_color(t.border)
-                  .bg(t.raised)
-                  .text_size(12)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .when(!this.loadingOrca && !this.importingAll && this.orcaBots.length > 0, (el) =>
-                    el.on_click((_e, cx) => this.importAllOrca(cx)),
-                  )
-                  .when(this.importingAll, (el) => el.opacity(0.6))
-                  .child(this.importingAll ? "正在导入…" : "全部导入"),
-              )
               .child(
                 h_flex()
                   .id("orca-import-done-btn")
@@ -780,16 +1357,46 @@ export default class BotsShelfView extends View {
                   .px(12)
                   .items_center()
                   .rounded(7)
-                  .bg(t.solid)
-                  .text_color(t.solid_foreground)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .text_color(t.foreground)
                   .text_size(12)
-                  .font_medium()
                   .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
                   .on_click(() => {
                     const ov = props()?.overlay;
                     if (ov) closeOverlay(ov);
                   })
-                  .child("完成"),
+                  .child("关闭"),
+              )
+              .child(
+                h_flex()
+                  .id("orca-import-all-btn")
+                  .h(30)
+                  .px(13)
+                  .items_center()
+                  .rounded(7)
+                  .bg(canImportAll ? t.solid : t.raised)
+                  .text_color(canImportAll ? t.solid_foreground : t.dim)
+                  .border_1()
+                  .border_color(canImportAll ? t.solid : t.border)
+                  .text_size(12)
+                  .font_medium()
+                  .when(canImportAll, (el) =>
+                    el
+                      .cursor_pointer()
+                      .hover((s) => s.opacity(0.9))
+                      .on_click((_e, cx) => this.importAllOrca(cx)),
+                  )
+                  .when(!canImportAll, (el) => el.opacity(0.6))
+                  .child(
+                    this.importingAll
+                      ? "正在导入…"
+                      : unimportedCount > 0
+                        ? `全部导入 (${unimportedCount})`
+                        : "已全部导入",
+                  ),
               ),
           ),
       );
@@ -822,6 +1429,8 @@ export default class BotsShelfView extends View {
           { id: "custom", name: "自定义助手", tagline: "从空白人设打造专属长期搭档", avatar: "bot", color: "#8B5CF6", default_agent: "opencode" },
         ];
     const knownMachines = machines();
+    const hasRemoteMachine = knownMachines.some((m) => Boolean(m.name));
+    const canSubmit = Boolean((this.nameInput?.value() || "").trim()) && !this.creating;
 
     const tplCard = (tpl) => {
       const on = this.selectedTpl === tpl.id;
@@ -837,7 +1446,7 @@ export default class BotsShelfView extends View {
         .cursor_pointer()
         .bg(on ? hexWithAlpha(accent, "16") : t.surface)
         .border_1()
-        .border_color(on ? accent : t.border)
+        .border_color(on ? hexWithAlpha(accent, "99") : t.border)
         .hover((s) => s.bg(on ? hexWithAlpha(accent, "1E") : t.hover))
         .on_click((_e, cx) => this.pickTemplate(tpl, cx))
         .child(
@@ -858,10 +1467,56 @@ export default class BotsShelfView extends View {
             .flex_1()
             .min_w(0)
             .gap(2)
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).truncate().child(tpl.name))
-            .child(div().text_size(10.8).text_color(t.dim).truncate().child(tpl.tagline)),
+            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(tpl.name))
+            .child(div().text_size(11).text_color(t.muted).child(tpl.tagline)),
         );
     };
+
+    const selectedTplObj = tpls.find((x) => x.id === this.selectedTpl) || tpls[0];
+    const agentRows = [];
+    for (let i = 0; i < BOT_AGENT_CATALOG.length; i += 3) {
+      agentRows.push(
+        h_flex()
+          .w_full()
+          .gap(7)
+          .children(
+            BOT_AGENT_CATALOG.slice(i, i + 3).map((ag) => {
+              const on = this.selectedAgent === ag.id;
+              return h_flex()
+                .id(`bag-${ag.id}`)
+                .flex_1()
+                .min_w(0)
+                .h(31)
+                .px(10)
+                .gap(7)
+                .items_center()
+                .justify_center()
+                .rounded(8)
+                .cursor_pointer()
+                .border_1()
+                .border_color(on ? this.selectedColor : t.border)
+                .bg(on ? hexWithAlpha(this.selectedColor, "1A") : t.surface)
+                .hover((s) => s.bg(on ? hexWithAlpha(this.selectedColor, "22") : t.hover))
+                .on_click((_e, cx) => {
+                  this.selectedAgent = ag.id;
+                  cx.notify();
+                })
+                .child(
+                  ag.tint
+                    ? svg(ag.icon).size(13.5).text_color(on ? t.foreground : t.muted)
+                    : image(ag.icon).w(13.5).h(13.5),
+                )
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .font_medium()
+                    .text_color(on ? t.foreground : t.muted)
+                    .child(ag.name),
+                );
+            }),
+          ),
+      );
+    }
 
     const rows = [];
     for (let i = 0; i < tpls.length; i += 2) {
@@ -938,8 +1593,8 @@ export default class BotsShelfView extends View {
           .flex_1()
           .min_h(0)
           .px(18)
-          .py(14)
-          .gap(13)
+          .py(12)
+          .gap(11)
           .overflow_y_scrollbar()
           .child(
             v_flex()
@@ -949,8 +1604,9 @@ export default class BotsShelfView extends View {
           )
           .child(
             h_flex()
-              .gap(10)
+              .gap(12)
               .items_center()
+              .child(div().pt(18).child(renderBotAvatar(selectedTplObj?.avatar || "bot", 34, t, this.selectedColor, 9)))
               .child(
                 v_flex()
                   .flex_1()
@@ -958,13 +1614,13 @@ export default class BotsShelfView extends View {
                   .child(div().text_size(11.5).font_medium().text_color(t.muted).child("显示名称"))
                   .child(
                     h_flex()
-                      .h(33)
+                      .h(34)
                       .px(10)
                       .items_center()
                       .rounded(8)
                       .bg(t.background)
                       .border_1()
-                      .border_color(this.nameFocused ? this.selectedColor : t.input)
+                      .border_color(this.nameFocused ? t.accent : t.input)
                       .child(
                         Input.new(this.nameInput)
                           .flex_1()
@@ -981,43 +1637,47 @@ export default class BotsShelfView extends View {
                   .child(div().text_size(11.5).font_medium().text_color(t.muted).child("标识色彩"))
                   .child(
                     h_flex()
-                      .h(33)
-                      .gap(6)
+                      .h(34)
+                      .gap(3)
                       .items_center()
                       .children(
                         BOT_PALETTE.map((col, idx) =>
                           div()
                             .id(`bcol-${idx}`)
-                            .size(this.selectedColor === col ? 20 : 17)
+                            .size(22)
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
                             .rounded(99)
-                            .bg(col)
                             .cursor_pointer()
-                            .when(this.selectedColor === col, (el) =>
-                              el.border(2).border_color(t.foreground),
-                            )
+                            .border(1.5)
+                            .border_color(this.selectedColor === col ? t.foreground : "#00000000")
                             .on_click((_e, cx) => {
                               this.selectedColor = col;
                               cx.notify();
-                            }),
+                            })
+                            .child(div().size(14).rounded(99).bg(col)),
                         ),
                       ),
                   ),
               ),
           )
-          .child(
-            v_flex()
-              .gap(5)
-              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("运行机器（跨机支持）"))
-              .child(
-                h_flex()
-                  .gap(6)
-                  .children(
-                    (knownMachines.length ? knownMachines : [{ name: null, layout: "ready" }]).map(
-                      (m) => {
+          .when(hasRemoteMachine, (el) =>
+            el.child(
+              v_flex()
+                .gap(5)
+                .child(div().text_size(11.5).font_medium().text_color(t.muted).child("运行机器"))
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .flex_wrap()
+                    .children(
+                      knownMachines.map((m) => {
                         const mName = m.name ?? null;
                         const active = this.selectedMachine === mName;
                         const online = m.layout === "ready";
-                        const label = mName || "本机 (This Mac)";
+                        const label = mName || "本机";
                         return h_flex()
                           .id(`bmach-${mName || "local"}`)
                           .h(28)
@@ -1045,55 +1705,25 @@ export default class BotsShelfView extends View {
                               .text_size(11.5)
                               .text_color(active ? t.foreground : t.muted)
                               .child(label),
+                          )
+                          .when(Boolean(mName), (el2) =>
+                            el2.child(
+                              div()
+                                .text_size(10)
+                                .text_color(t.dim)
+                                .child("· 暂不支持协作"),
+                            ),
                           );
-                      },
+                      }),
                     ),
-                  ),
-              ),
+                ),
+            ),
           )
           .child(
             v_flex()
-              .gap(5)
+              .gap(6)
               .child(div().text_size(11.5).font_medium().text_color(t.muted).child("底层驱动 Agent"))
-              .child(
-                h_flex()
-                  .gap(6)
-                  .overflow_x_scrollbar()
-                  .children(
-                    BOT_AGENT_CATALOG.map((ag) => {
-                      const on = this.selectedAgent === ag.id;
-                      return h_flex()
-                        .id(`bag-${ag.id}`)
-                        .h(29)
-                        .px(10)
-                        .gap(6)
-                        .flex_none()
-                        .items_center()
-                        .rounded(7)
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(on ? this.selectedColor : t.border)
-                        .bg(on ? hexWithAlpha(this.selectedColor, "18") : t.surface)
-                        .hover((s) => s.bg(t.hover))
-                        .on_click((_e, cx) => {
-                          this.selectedAgent = ag.id;
-                          cx.notify();
-                        })
-                        .child(
-                          ag.tint
-                            ? svg(ag.icon).size(13.5).text_color(t.foreground)
-                            : image(ag.icon).w(13.5).h(13.5),
-                        )
-                        .child(
-                          div()
-                            .text_size(11.5)
-                            .font_medium()
-                            .text_color(on ? t.foreground : t.muted)
-                            .child(ag.name),
-                        );
-                    }),
-                  ),
-              ),
+              .child(v_flex().w_full().gap(7).children(agentRows)),
           ),
       )
       .child(
@@ -1105,7 +1735,7 @@ export default class BotsShelfView extends View {
           .border_t(1)
           .border_color(t.border)
           .bg(t.chrome)
-          .child(div().text_size(11).text_color(t.dim).child("独立 SOUL.md 与 MEMORY.md · 后台无痕常驻"))
+          .child(div().text_size(11).text_color(t.dim).child("独立人设与记忆 · 独立终端空间"))
           .child(
             h_flex()
               .gap(8)
@@ -1135,13 +1765,17 @@ export default class BotsShelfView extends View {
                   .px(14)
                   .items_center()
                   .rounded(7)
-                  .bg(t.solid)
-                  .text_color(t.solid_foreground)
+                  .bg(canSubmit ? t.solid : t.raised)
+                  .text_color(canSubmit ? t.solid_foreground : t.dim)
                   .text_size(12)
                   .font_medium()
-                  .cursor_pointer()
-                  .hover((s) => s.opacity(0.9))
-                  .on_click((_e, cx) => this.submitCreate(cx))
+                  .when(canSubmit, (el) =>
+                    el
+                      .cursor_pointer()
+                      .hover((s) => s.opacity(0.9))
+                      .on_click((_e, cx) => this.submitCreate(cx)),
+                  )
+                  .when(!canSubmit, (el) => el.opacity(0.65))
                   .child(this.creating ? "正在创建…" : "创建并打开对话"),
               ),
           ),
@@ -1205,8 +1839,12 @@ export default class BotsShelfView extends View {
     const accent = bot.color || t.accent;
     const loud = view.tone === "needs" || view.tone === "done";
 
-    const row = h_flex()
+    const hotBot = this.hot === key;
+    const canQuickSpawn = hotBot && !bot.machine && !opening;
+    const row = this.onHover(
+      h_flex()
         .id(key)
+        .relative()
         .h(SHELF.row - 2)
         .mb(2)
         .flex_none()
@@ -1217,11 +1855,25 @@ export default class BotsShelfView extends View {
         .cursor_pointer()
         .when(onHome, (el) => el.bg(t.selected))
         .when(!onHome, (el) => el.hover((s) => s.bg(t.hover)))
-        .on_click((_e, cx) => this.openBot(bot, cx))
+        .on_click((_e, cx) => this.openBot(bot, cx)),
+      key,
+    )
+      .when(onHome, (el) =>
+        el.child(
+          div()
+            .absolute()
+            .left(0)
+            .top(13)
+            .w(2.5)
+            .h(18)
+            .rounded(2)
+            .bg(accent),
+        ),
+      )
       .child(
         div()
           .flex_none()
-          .when(view.tone === "off" && !opening, (el) => el.opacity(0.55))
+          .when(view.tone === "off" && !opening, (el) => el.opacity(0.76))
           .child(renderBotAvatar(bot.avatar, 28, t, accent, 8)),
       )
       .child(
@@ -1235,18 +1887,30 @@ export default class BotsShelfView extends View {
               .w_full()
               .truncate()
               .text_size(11.5)
-              .text_color(opening ? t.muted : loud ? TONE[view.tone](t) : view.tone === "working" ? t.foreground : t.muted)
+              .text_color(
+                opening
+                  ? t.muted
+                  : loud
+                    ? TONE[view.tone](t)
+                    : view.tone === "working"
+                      ? t.working
+                      : t.muted,
+              )
               .child(opening ? "正在启动" : view.text),
           ),
       )
-      .when((opening || view.tone === "working"), (el) =>
+      .when(canQuickSpawn, (el) =>
+        el.child(this.iconButton(`${key}-spawn`, "plus", `给「${bot.name}」派支线`, t, () => this.openSpawnModal(bot), 22)),
+      )
+      .when(opening || view.tone === "working", (el) =>
         el.child(svg("mods/workspace-chrome/spinner.svg").size(12).mx(6).flex_none().text_color(t.working).spin(900)),
       )
-      .when(loud, (el) => el.child(div().size(7).mx(8).flex_none().rounded(4).bg(TONE[view.tone](t))));
+      .when(loud && !canQuickSpawn, (el) => el.child(div().size(7).mx(8).flex_none().rounded(4).bg(TONE[view.tone](t))));
 
     return v_flex()
       .id(`${key}-group`)
       .flex_none()
+      .when(view.tasks.length > 0, (el) => el.pb(3))
       .child(row)
       .children(view.tasks.map((task) => this.renderTask(task, t, task.address === activeTerm)));
   }
@@ -1256,59 +1920,77 @@ export default class BotsShelfView extends View {
     const hot = this.hot === key;
     const confirming = this.confirmClose === task.address;
     const note = confirming
-      ? "再点一次停止"
+      ? "再点停止"
       : task.state === "needs"
         ? task.trust ? "等你信任目录" : "等你处理"
         : task.state === "done"
           ? task.reported ? "已回报" : "已停下"
           : formatElapsed(task.startedMs);
-    return this.onHover(
-      h_flex()
-        .id(key)
-        .h(SHELF.task - 2)
-        .mb(2)
-        .ml(22)
-        .pl(12)
-        .pr(4)
-        .gap(8)
-        .flex_none()
-        .rounded(7)
-        .items_center()
-        .cursor_pointer()
-        .when(active, (el) => el.bg(t.selected))
-        .when(!active, (el) => el.hover((s) => s.bg(t.hover)))
-        .tooltip(task.cwd)
-        .on_click(() => run("agent.focus", { terminal: task.address })),
-      key,
-    )
+    return div()
+      .id(`${key}-rail`)
+      .ml(21)
+      .pl(7)
+      .pb(2)
+      .flex_none()
+      .border_l(1.5)
+      .border_color(active ? t.accent : t.border)
       .child(
-        task.state === "working"
-          ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)
-          : task.state === "done"
-            ? svg("mods/bots/icons/check.svg").size(12).flex_none().text_color(task.reported ? t.done : t.dim)
-            : div().size(7).mx(2).flex_none().rounded(4).bg(t.blocked),
-      )
-      .child(
-        div()
-          .flex_1()
-          .min_w(0)
-          .truncate()
-          .text_size(12)
-          .text_color(active || task.state !== "done" ? t.foreground : t.muted)
-          .child(task.title),
-      )
-      .when(!hot || confirming, (el) =>
-        el.child(
-          div()
-            .flex_none()
+        this.onHover(
+          h_flex()
+            .id(key)
+            .h(SHELF.task - 2)
+            .pl(7)
             .pr(4)
-            .text_size(11)
-            .text_color(confirming || task.state === "needs" ? t.blocked : t.dim)
-            .child(note),
-        ),
-      )
-      .when(hot, (el) =>
-        el.child(this.iconButton(`${key}-x`, "x", task.state === "done" ? "关闭支线" : "停止支线", t, (cx) => this.closeTask(task, cx), 20)),
+            .gap(7)
+            .flex_none()
+            .rounded(6)
+            .items_center()
+            .cursor_pointer()
+            .when(active, (el) => el.bg(t.selected))
+            .when(!active, (el) => el.hover((s) => s.bg(t.hover)))
+            .tooltip(task.cwd)
+            .on_click(() => run("agent.focus", { terminal: task.address })),
+          key,
+        )
+          .child(
+            task.state === "working"
+              ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)
+              : task.state === "done"
+                ? svg("mods/bots/icons/check.svg").size(11.5).flex_none().text_color(task.reported ? t.done : t.muted)
+                : div().size(7).mx(2).flex_none().rounded(4).bg(t.blocked),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11.8)
+              .text_color(active || task.state !== "done" ? t.foreground : t.muted)
+              .child(task.title),
+          )
+          .when(!hot || confirming, (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(confirming ? 5 : 0)
+                .py(confirming ? 0.5 : 0)
+                .pr(confirming ? 5 : 4)
+                .rounded(confirming ? 4 : 0)
+                .when(confirming, (e2) => e2.bg(hexWithAlpha(t.blocked, "1E")))
+                .text_size(confirming ? 10.5 : 10.8)
+                .text_color(
+                  confirming || task.state === "needs"
+                    ? t.blocked
+                    : task.state === "done" && task.reported
+                      ? t.done
+                      : t.dim,
+                )
+                .child(note),
+            ),
+          )
+          .when(hot && !confirming, (el) =>
+            el.child(this.iconButton(`${key}-x`, "x", task.state === "done" ? "关闭支线" : "停止支线", t, (cx) => this.closeTask(task, cx), 20)),
+          ),
       );
   }
 
@@ -1316,6 +1998,7 @@ export default class BotsShelfView extends View {
     if (this.mode === "settings") return this.settings.render();
     if (this.mode === "create") return this.renderCreateModal();
     if (this.mode === "import") return this.renderImportModal();
+    if (this.mode === "spawn") return this.renderSpawnModal();
 
     const t = theme();
     const all = terminals();
@@ -1333,7 +2016,18 @@ export default class BotsShelfView extends View {
         .hover((s) => s.bg(t.hover))
         .tooltip(needs ? `${needs} 个 Bot 等你处理` : "Bots")
         .on_click((_e, cx) => this.handleCommand("open", cx))
-        .child(svg("mods/bots/icons/bot.svg").size(15).text_color(needs ? t.blocked : t.muted));
+        .child(
+          div()
+            .relative()
+            .size(26)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(svg("mods/bots/icons/bot.svg").size(15).text_color(needs ? t.blocked : t.muted))
+            .when(needs > 0, (el) =>
+              el.child(div().absolute().top(2).right(2).size(6).rounded(3).bg(t.blocked)),
+            ),
+        );
     }
 
     const space = spaces().find((s) => s.active);
@@ -1342,8 +2036,7 @@ export default class BotsShelfView extends View {
       .size_full()
       .min_h(0)
       .bg(t.chrome)
-      .border_b(1)
-      .border_color(t.border)
+      .on_size_change((_size, cx) => this.syncShelfHeight(cx))
       .child(
         this.onHover(
           h_flex()
@@ -1372,6 +2065,52 @@ export default class BotsShelfView extends View {
           )
           .child(this.iconButton("bots-import-btn", "arrow-down", "从 Orca 导入", t, () => this.openImportModal()))
           .child(this.iconButton("bots-new-btn", "plus", "新建 Bot", t, () => this.openCreateModal())),
+      )
+      .when(Boolean(this.loadError) && !views.length, (el) =>
+        el.child(
+          h_flex()
+            .mx(10)
+            .mb(8)
+            .px(8)
+            .py(6)
+            .gap(8)
+            .items_center()
+            .rounded(7)
+            .bg(hexWithAlpha(t.blocked, "14"))
+            .border_1()
+            .border_color(hexWithAlpha(t.blocked, "40"))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(11.5)
+                .text_color(t.blocked)
+                .tooltip(this.loadError)
+                .child(`读取失败：${this.loadError}`),
+            )
+            .child(
+              div()
+                .id("bots-shelf-retry")
+                .flex_none()
+                .px(7)
+                .py(2)
+                .rounded(5)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.loadError = null;
+                  this.loadBundle(cx, false);
+                  cx.notify();
+                })
+                .child("重试"),
+            ),
+        ),
       )
       .when(this.shelfOpen && views.length > 0, (el) =>
         el.child(

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bots import collab, db
+from bots import collab, db, extras
 
 
 class CollabTests(unittest.TestCase):
@@ -280,6 +280,16 @@ class CollabTests(unittest.TestCase):
                 cwd=os.path.join(self.tmpdir.name, "nope"),
                 owner="chief",
             )
+        self._live_home_terminal("chief", addr="t-home")
+        with self.assertRaisesRegex(ValueError, "不认识这个 Agent"):
+            collab.spawn(
+                self.conn,
+                title="x",
+                task="y",
+                cwd=self._project_dir(),
+                owner="chief",
+                agent="bogus",
+            )
 
     def test_spawn_fails_when_the_side_terminal_exits_right_away(self):
         self._make_bot("chief", "幕僚长")
@@ -349,6 +359,103 @@ class CollabTests(unittest.TestCase):
         self.assertNotIn("幕僚长（chief）", section)
         for cmd in ("herdr-bot spawn", "herdr-bot ask", "herdr-bot reply"):
             self.assertIn(cmd, section)
+
+    def test_wait_agent_fails_fast_on_finished_terminal(self):
+        calls = []
+
+        def fake_get(addr):
+            calls.append(addr)
+            return {"address": addr, "state": "finished", "foreground": {"argv": ["zsh"]}}
+
+        with mock.patch.object(collab, "get_terminal", side_effect=fake_get), mock.patch.object(
+            collab, "hc", return_value="Error: unknown model foo"
+        ):
+            with self.assertRaisesRegex(collab.CollabError, "unknown model foo"):
+                collab._wait_agent("t-dead", timeout=20.0)
+        self.assertEqual(len(calls), 1)
+
+    def test_launch_argv_includes_effort_flags(self):
+        self.assertEqual(
+            collab.launch_argv("claude", model="opus", effort="high", task="hi"),
+            ["claude", "--model", "opus", "--effort", "high", "hi"],
+        )
+        self.assertEqual(
+            collab.launch_argv("omp", model="m", effort="medium", task="hi"),
+            ["omp", "--model", "m", "--thinking", "medium", "hi"],
+        )
+        self.assertEqual(
+            collab.launch_argv("pi", model="m", effort="low", task="hi"),
+            ["pi", "--model", "m", "--thinking", "low", "hi"],
+        )
+
+    def test_extras_mcp_flags_and_parse_server(self):
+        self.assertEqual(extras.parse_server("https://127.0.0.1:8080/mcp")["name"], "local-8080")
+        self.assertEqual(extras.parse_server("http://localhost/mcp")["name"], "local")
+        self.assertEqual(extras.parse_server("https://10.0.0.5/mcp")["name"], "ip-10-0-0-5")
+
+        home = os.path.join(self.tmpdir.name, "mcp-home")
+        os.makedirs(home, exist_ok=True)
+        srv = extras.parse_server("API_KEY=sec npx -y @foo/bar-mcp --flag")
+        extras.mcp_save(home, [srv])
+        codex_flags = extras.mcp_flags("codex", home)
+        self.assertIn('mcp_servers.bar-mcp.env.API_KEY="sec"', codex_flags)
+        self.assertEqual(
+            extras.mcp_flags("pi", home),
+            ["--mcp-config", os.path.join(home, ".mcp.json")],
+        )
+
+    def test_open_bot_focus_reveals_inspector(self):
+        bot = self._make_bot("chief", "幕僚长")
+        self._live_home_terminal("chief", addr="t-home")
+        out = collab.open_bot(self.conn, bot, focus=True)
+        self.assertEqual(out["terminal"], "t-home")
+        self.assertIn(("space.select", {"id": "sp1"}), self.app_calls)
+        self.assertIn(("tab.select", {"id": "tb1"}), self.app_calls)
+        self.assertIn(("layout.select", {"stack": "panel-body", "child": "bot-inspector"}), self.app_calls)
+        self.assertIn(("layout.show", {"id": "panel"}), self.app_calls)
+
+    def test_memory_rules_text_prioritizes_rules_and_spawn_toggle(self):
+        bot = self._make_bot("chief", "幕僚长")
+        self.assertEqual(collab._memory_rules_text(bot), "")
+        db.write_persona(
+            self.conn,
+            bot_id="chief",
+            memory=(
+                "# MEMORY\n"
+                "- 2026-12-20 Fact: 仓库在 ~/github/herdr-mods\n"
+                "- 2026-12-25 Rule: 禁止自动推送代码\n"
+                "- 2026-12-26 Prefers: 回答先给结论\n"
+                "- 2026-12-24 Decided: 默认只读排查\n"
+            ),
+        )
+        mem = collab._memory_rules_text(bot)
+        self.assertIn("来自「幕僚长」的长期规则与偏好", mem)
+        self.assertLess(mem.index("Rule: 禁止自动推送代码"), mem.index("Fact: 仓库"))
+        self.assertLess(mem.index("Prefers: 回答先给结论"), mem.index("Fact: 仓库"))
+        self.assertLess(mem.index("Decided: 默认只读排查"), mem.index("Fact: 仓库"))
+
+        self._live_home_terminal("chief", addr="t-home")
+        self.terminals["side-9"] = {
+            "address": "side-9",
+            "state": "live",
+            "status": {"state": "working"},
+            "foreground": {"argv": ["opencode"]},
+            "labels": {},
+        }
+        project = self._project_dir()
+        out = collab.spawn(
+            self.conn, title="", task="检查登录超时\n补充说明", cwd=project, owner="chief", include_memory=True
+        )
+        self.assertEqual(out["title"], "检查登录超时")
+        run_call = next(c for c in reversed(self.hc_calls) if c[0] == "run")
+        self.assertIn("禁止自动推送代码", run_call[-1])
+
+        self.hc_calls.clear()
+        collab.spawn(
+            self.conn, title="无记忆", task="只查配置", cwd=project, owner="chief", include_memory=False
+        )
+        run_call2 = next(c for c in reversed(self.hc_calls) if c[0] == "run")
+        self.assertNotIn("禁止自动推送代码", run_call2[-1])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import {
   hc,
   home,
   notify,
+  readTextFile,
   run,
   setShared,
   settings,
@@ -19,11 +20,14 @@ import {
   spaces,
   terminals,
   theme,
+  watchFolder,
 } from "herdr";
 import {
+  AVATAR_ICONS,
   BOTS_SPACES_KEY,
   BOTS_VERSION_KEY,
   BOT_AGENT_CATALOG,
+  BOT_PALETTE,
   MASCOT_CODES,
   avatarIconPath,
   clockText,
@@ -31,9 +35,10 @@ import {
   botView,
   formatElapsed,
   hexWithAlpha,
+  homeTerminal,
   mascotPath,
 } from "./helpers.js";
-import { appendMemoryFact, parseMemoryFacts, removeMemoryFactByIndex } from "./memory.js";
+import { appendMemoryFact, parseMemoryFactMeta, parseMemoryFacts, removeMemoryFactByIndex } from "./memory.js";
 
 const TABS = [
   ["now", "现状"],
@@ -55,12 +60,14 @@ async function botCli(args, stdin = null) {
 function avatarOf(bot, size, t, radius = 8) {
   const mascot = mascotPath(bot.avatar);
   const accent = bot.color || t.accent;
-  const box = div().size(size).flex_none().rounded(radius).overflow_hidden().border_1();
-  if (mascot) return box.bg(t.surface).border_color(t.border).child(image(mascot).w(size - 2).h(size - 2).rounded(radius - 1));
+  const box = div().size(size).flex_none().flex().items_center().justify_center().rounded(radius).overflow_hidden().border_1();
+  if (mascot) {
+    return box
+      .bg(t.raised)
+      .border_color(hexWithAlpha(accent, "78"))
+      .child(image(mascot).w(size - 6).h(size - 6).rounded(Math.max(3, radius - 3)));
+  }
   return box
-    .flex()
-    .items_center()
-    .justify_center()
     .bg(hexWithAlpha(accent, "22"))
     .border_color(hexWithAlpha(accent, "52"))
     .child(svg(avatarIconPath(bot.avatar)).size(Math.round(size * 0.5)).text_color(accent));
@@ -82,7 +89,7 @@ export class BotSettings {
     this.hot = null;
     this.focusedInput = null;
 
-    this.mcpInput = this.input("mcp", "网址，或启动命令", (cx) => this.addMcp(cx));
+    this.mcpInput = this.input("mcp", "URL 或启动命令", (cx) => this.addMcp(cx));
     this.timeInput = this.input("time", "09:00", (cx) => this.addSchedule(cx));
     this.planInput = this.input("plan", "要做什么", (cx) => this.addSchedule(cx));
     this.soulInput = this.textarea("soul", 22, "它是谁、怎么工作、不能做什么");
@@ -91,18 +98,83 @@ export class BotSettings {
       cx.notify();
     });
     this.factInput = this.input("fact", "记一条长期有效的事实或偏好", (cx) => this.addFact(cx));
+    this.nameInput = this.input("name", "Bot 名称", (cx) => this.saveName(cx));
     this.modelInput = this.input("model", "留空则用该 Agent 的默认模型", (cx) => this.saveModel(cx));
     if (checking()) return;
 
     cx.timer.every(300, (cx) => {
+      const req = shared("bots.inspector.tab");
+      if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
+        this._seenTabAt = req.at;
+        this.tab = req.tab;
+        this.editing = false;
+        cx.notify();
+      }
       const botId = this.shownBot();
       const key = `${botId}|${shared(BOTS_VERSION_KEY) || 0}`;
       if (key === this._key) return;
       this._key = key;
       this.load(botId, cx);
     });
+    cx.timer.every(2500, (cx) => {
+      if (!this.bot || this.busy || this._checkingJobs) return;
+      this._checkingJobs = true;
+      cx.spawn(async (cx) => {
+        try {
+          const raw = await readTextFile(`${appHome()}/sched/jobs.json`).catch(() => null);
+          if (this._lastJobsRaw === undefined) {
+            this._lastJobsRaw = raw;
+          } else if (raw !== this._lastJobsRaw) {
+            this._lastJobsRaw = raw;
+            if (this.bot && this.shownBot() === this.bot.id && !this.busy) {
+              this.load(this.bot.id, cx);
+            }
+          }
+        } finally {
+          this._checkingJobs = false;
+        }
+      });
+    });
     cx.timer.every(4000, (cx) => this.readLive(cx));
     cx.timer.every(30000, (cx) => cx.notify());
+  }
+
+  watchBotHome(botId, homeDir, cx) {
+    if (!botId || !homeDir) {
+      this._watchPending?.cancel?.();
+      this._watchPending = null;
+      this._watchHome = null;
+      return;
+    }
+    if (this._watchHome === homeDir) return;
+    this._watchPending?.cancel?.();
+    this._watchHome = homeDir;
+    const pending = watchFolder(homeDir);
+    this._watchPending = pending;
+    cx.spawn(async (cx) => {
+      let current = pending;
+      try {
+        for (;;) {
+          await current;
+          if (this._watchPending !== current || this.shownBot() !== botId) return;
+          if (!this.busy && !this.editing) {
+            this._reloadAt = Date.now();
+            const stamp = this._reloadAt;
+            cx.timer.after(250, (cx) => {
+              if (this._reloadAt === stamp && this.shownBot() === botId && !this.busy && !this.editing) {
+                this.load(botId, cx);
+              }
+            });
+          }
+          current = watchFolder(homeDir);
+          this._watchPending = current;
+        }
+      } catch {}
+      if (this._watchPending === current) {
+        this._watchPending = null;
+        this._watchHome = null;
+      }
+    });
   }
 
   /** The panel follows the space on screen. */
@@ -159,6 +231,7 @@ export class BotSettings {
   load(botId, cx) {
     if (!botId) {
       this.bot = null;
+      this.watchBotHome(null, null, cx);
       return cx.notify();
     }
     const switched = this.bot?.id !== botId;
@@ -166,6 +239,8 @@ export class BotSettings {
       this.bot = null;
       this.error = null;
       this.editing = false;
+      this.soulExpanded = false;
+      this.avatarsExpanded = false;
       this.soulDirty = false;
       this.confirmDelete = false;
       this.tab = "now";
@@ -185,8 +260,10 @@ export class BotSettings {
         this.mcp = detail.mcp || [];
         this.inherited = detail.mcpInherited || [];
         this.schedule = detail.schedule || [];
+        if (this.focusedInput !== "name") this.nameInput.set_value(this.bot.name || "");
         if (this.focusedInput !== "model") this.modelInput.set_value(this.bot.model || "");
         if (!this.soulDirty) this.soulInput.set_value(this.persona.soul || "");
+        if (this.persona.home) this.watchBotHome(botId, this.persona.home, cx);
       } catch (e) {
         this.error = String(e?.message || e);
       }
@@ -282,9 +359,35 @@ export class BotSettings {
     this.factInput.set_value("");
   }
 
+  saveName(cx) {
+    const name = this.nameInput.value().trim();
+    if (!name || name === this.bot?.name) return;
+    this.update(["--name", name], cx);
+  }
+
+  tidyMemory(cx) {
+    this.act("tidy", cx, async () => {
+      const res = await botCli(["tidy-memory", this.bot.id, "--json"]);
+      const removed = Number(res?.removed || 0);
+      notify({
+        title: removed > 0 ? `已归档 ${removed} 条重复记忆` : "没有重复记忆",
+        body: removed > 0 ? "重复条目已移至 memory/archive.md" : "MEMORY.md 已经很整洁",
+        level: removed > 0 ? "success" : "info",
+        timeout: 3000,
+      });
+    }, "记忆整理失败");
+  }
+
   saveModel(cx) {
-    this.needsRestart = true;
-    this.update(["--model", this.modelInput.value().trim()], cx);
+    const nextModel = this.modelInput.value().trim();
+    if (homeTerminal(terminals(), this.bot?.id)) this.needsRestart = true;
+    this.update(["--model", nextModel], cx);
+  }
+
+  switchAgent(agentId, cx) {
+    if (!this.bot || this.bot.agent === agentId) return;
+    if (homeTerminal(terminals(), this.bot.id)) this.needsRestart = true;
+    this.update(["--agent", agentId, "--model", ""], cx);
   }
 
   update(args, cx) {
@@ -375,24 +478,79 @@ export class BotSettings {
   }
 
   /** Icon, title with details under it, and something short on the right. */
-  entry(id, t, { icon = null, title, details = [], side = null, onClick = null }) {
+  entry(id, t, { icon = null, title, details = [], side = null, onClick = null, card = false, topAlign = true }) {
     return h_flex()
       .id(id)
       .w_full()
-      .py(6)
+      .px(10)
+      .py(8)
       .gap(10)
-      .items_start()
-      .rounded(8)
+      .when(topAlign, (el) => el.items_start())
+      .when(!topAlign, (el) => el.items_center())
+      .rounded(9)
+      .when(card, (el) => el.bg(t.surface).border_1().border_color(t.border))
       .when(Boolean(onClick), (el) => el.cursor_pointer().hover((x) => x.bg(t.hover)).on_click((_e, cx) => onClick(cx)))
-      .when(Boolean(icon), (el) => el.child(h_flex().w(12).h(19).flex_none().items_center().justify_center().child(icon)))
+      .when(Boolean(icon), (el) => el.child(h_flex().w(14).h(topAlign ? 19 : 16).flex_none().items_center().justify_center().child(icon)))
       .child(
         v_flex()
           .flex_1()
           .min_w(0)
-          .child(div().w_full().text_size(12.5).text_color(t.foreground).child(title))
+          .gap(2)
+          .child(typeof title === "string" ? div().w_full().text_size(12.5).text_color(t.foreground).child(title) : title)
           .children(details.filter(Boolean)),
       )
-      .when(Boolean(side), (el) => el.child(typeof side === "string" ? div().flex_none().pt(1).text_size(11.5).text_color(t.dim).child(side) : side));
+      .when(Boolean(side), (el) => el.child(typeof side === "string" ? div().flex_none().pt(topAlign ? 1 : 0).text_size(11.5).text_color(t.dim).child(side) : side));
+  }
+
+  sectionCard(t, ...children) {
+    return v_flex()
+      .w_full()
+      .p(12)
+      .gap(8)
+      .rounded(10)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .children(children.filter(Boolean));
+  }
+
+  badge(label, t, { color = null, bg = null } = {}) {
+    return div()
+      .flex_none()
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .bg(bg || t.raised)
+      .border_1()
+      .border_color(bg ? hexWithAlpha(color || t.border, "35") : t.border)
+      .text_size(10)
+      .font_medium()
+      .text_color(color || t.muted)
+      .child(label);
+  }
+
+  smallIconButton(id, icon, tooltip, t, onClick, { off = false } = {}) {
+    return div()
+      .id(id)
+      .size(26)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(7)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.surface)
+      .text_color(off ? t.dim : t.muted)
+      .tooltip(tooltip)
+      .when(!off, (el) =>
+        el
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => onClick(cx)),
+      )
+      .when(off, (el) => el.opacity(0.5))
+      .child(svg(`mods/bots/icons/${icon}.svg`).size(13));
   }
 
   hint(text, t) {
@@ -460,11 +618,11 @@ export class BotSettings {
     const doneCount = this.log.filter((e) => e.state === "done").length;
     const small = (text, color = t.muted) => div().w_full().text_size(12).text_color(color).child(text);
     const mono = (text) =>
-      div().w_full().truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(11.5).text_color(t.dim).child(text);
+      div().w_full().truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(11).text_color(t.dim).child(text);
 
     return v_flex()
       .w_full()
-      .gap(20)
+      .gap(18)
       .when(needs.length > 0 || view.term?.status === "blocked", (el) =>
         el.child(
           v_flex()
@@ -487,11 +645,27 @@ export class BotSettings {
       .child(
         v_flex()
           .w_full()
-          .gap(2)
-          .child(this.heading("进行中", t))
+          .gap(6)
+          .child(
+            this.heading(
+              "进行中",
+              t,
+              h_flex()
+                .gap(10)
+                .flex_none()
+                .items_center()
+                .when(running.length > 0, (el) =>
+                  el.child(div().text_size(11).text_color(t.working).child(`${running.length} 个`)),
+                )
+                .when(!bot.machine, (el) =>
+                  el.child(this.link("now-spawn", "+ 派支线", t, () => run(`bots.spawn-${bot.id}`))),
+                ),
+            ),
+          )
           .children(
             running.map((k) =>
               this.entry(`now-${k.address}`, t, {
+                card: true,
                 icon: svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900),
                 title: k.title,
                 details: [small(k.cwd.split("/").pop() || ""), this.live[k.address] && mono(this.live[k.address])],
@@ -500,13 +674,20 @@ export class BotSettings {
               }),
             ),
           )
-          .when(!running.length, (el) => el.child(small(view.tone === "working" ? view.text : "没有在做的事，直接在终端里交代就行。"))),
+          .when(!running.length, (el) =>
+            el.child(
+              this.sectionCard(
+                t,
+                small(view.tone === "working" ? view.text : "没有在做的事，直接在终端里交代就行。"),
+              ),
+            ),
+          ),
       )
       .when(done.length > 0, (el) =>
         el.child(
           v_flex()
             .w_full()
-            .gap(2)
+            .gap(6)
             .child(
               this.heading("最近完成", t, doneCount > 5 ? this.link("all-done", this.allDone ? "收起" : `全部 ${doneCount}`, t, () => (this.allDone = !this.allDone)) : null),
             )
@@ -514,10 +695,16 @@ export class BotSettings {
               done.map((e) => {
                 const open = this.openEntry === e.id;
                 return this.entry(`done-${e.id}`, t, {
+                  card: true,
                   icon: svg("mods/bots/icons/check.svg").size(12).text_color(t.done),
                   title: e.title,
                   details: [open ? small(e.summary) : small(e.summary.split("\n")[0]).truncate()],
-                  side: clockText(e.updated_at),
+                  side: h_flex()
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .child(div().text_size(11).text_color(t.dim).child(clockText(e.updated_at)))
+                    .child(svg(`mods/bots/icons/chevron-${open ? "down" : "right"}.svg`).size(11).text_color(t.dim)),
                   onClick: (cx) => {
                     this.openEntry = open ? null : e.id;
                     cx.notify();
@@ -530,7 +717,7 @@ export class BotSettings {
       .child(
         v_flex()
           .w_full()
-          .gap(4)
+          .gap(6)
           .child(
             this.heading("接下来", t, this.link("plan-add", this.planning ? "取消" : "添加定时", t, (cx) => {
               this.planning = !this.planning;
@@ -539,26 +726,38 @@ export class BotSettings {
           )
           .when(Boolean(this.planning), (el) =>
             el.child(
-              h_flex()
-                .w_full()
-                .gap(6)
-                .items_center()
-                .child(div().w(62).flex_none().child(this.line("time", this.timeInput, t)))
-                .child(div().flex_1().min_w(0).child(this.line("plan", this.planInput, t)))
-                .child(this.button("plan-save", "每天", t, (cx) => this.addSchedule(cx), { primary: true, off: this.busy === "schedule" })),
+              this.sectionCard(
+                t,
+                this.line("plan", this.planInput, t),
+                h_flex()
+                  .w_full()
+                  .gap(8)
+                  .items_center()
+                  .child(div().flex_none().text_size(12).text_color(t.muted).child("每天"))
+                  .child(div().w(72).flex_none().child(this.line("time", this.timeInput, t)))
+                  .child(div().flex_1())
+                  .child(this.button("plan-save", "添加", t, (cx) => this.addSchedule(cx), { primary: true, off: this.busy === "schedule" })),
+              ),
             ),
           )
           .children(
             this.schedule.map((j) => {
               const key = `job-${j.id}`;
-              return this.hover(this.entry(key, t, {
-                title: j.text,
-                details: [small(j.when)],
-                side: this.xButton(`${key}-x`, "删除这个定时", key, t, (cx) => this.removeSchedule(j, cx)),
-              }), key);
+              return this.hover(
+                this.entry(key, t, {
+                  card: true,
+                  topAlign: false,
+                  title: j.text,
+                  details: [small(j.when)],
+                  side: this.xButton(`${key}-x`, "删除这个定时", key, t, (cx) => this.removeSchedule(j, cx)),
+                }),
+                key,
+              );
             }),
           )
-          .when(!this.schedule.length && !this.planning, (el) => el.child(small("没有定时任务。"))),
+          .when(!this.schedule.length && !this.planning, (el) =>
+            el.child(this.sectionCard(t, small("没有定时任务。"))),
+          ),
       );
   }
 
@@ -566,14 +765,24 @@ export class BotSettings {
     return v_flex()
       .w_full()
       .p(12)
-      .gap(4)
+      .gap(5)
       .rounded(10)
-      .bg(hexWithAlpha(t.blocked, "18"))
-      .child(div().w_full().text_size(12.5).font_medium().text_color(t.foreground).child(title))
-      .when(Boolean(body), (el) => el.child(div().w_full().text_size(12).text_color(t.muted).child(body)))
+      .bg(hexWithAlpha(t.blocked, "14"))
+      .border_1()
+      .border_color(hexWithAlpha(t.blocked, "45"))
       .child(
         h_flex()
           .w_full()
+          .gap(7)
+          .items_center()
+          .child(div().size(7).flex_none().rounded(4).bg(t.blocked))
+          .child(div().flex_1().min_w(0).text_size(12.5).font_medium().text_color(t.foreground).child(title)),
+      )
+      .when(Boolean(body), (el) => el.child(div().w_full().pl(14).text_size(12).text_color(t.muted).child(body)))
+      .child(
+        h_flex()
+          .w_full()
+          .pl(14)
           .pt(6)
           .gap(6)
           .flex_wrap()
@@ -583,64 +792,110 @@ export class BotSettings {
 
   renderTools(t, bot) {
     const sub = (text) =>
-      div().w_full().truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(11.5).text_color(t.dim).child(text);
-    const none = (text) => this.hint(text, t);
+      div().w_full().truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(11).text_color(t.dim).child(text);
+    const homeOnlyMcp = ["opencode", "devin", "omp"].includes(bot.agent);
     return v_flex()
       .w_full()
-      .gap(20)
+      .gap(16)
       .when(this.needsRestart, (el) => el.child(this.restartRow(t, bot)))
       .child(
         v_flex()
           .w_full()
-          .gap(4)
-          .child(this.heading(`${bot.name}自己的 MCP`, t))
+          .gap(6)
+          .child(this.heading(`${bot.name}自己的 MCP`, t, this.mcp.length > 0 ? div().text_size(11).text_color(t.dim).child(`${this.mcp.length} 个`) : null))
           .children(
             this.mcp.map((m) => {
               const key = `mcp-${m.name}`;
-              return this.hover(this.entry(key, t, {
-                title: m.name,
-                details: [sub(m.url || [m.command, ...(m.args || [])].join(" "))],
-                side: h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(this.xButton(`${key}-x`, "移除", key, t, (cx) => this.mcpAct(["rm", m.name], cx)))
-                  .child(this.toggle(`${key}-on`, m.enabled, t, (cx) => this.mcpAct([m.enabled ? "off" : "on", m.name], cx))),
-              }), key);
+              const isHttp = Boolean(m.url);
+              const hasEnv = Boolean(m.env && Object.keys(m.env).length > 0);
+              return this.hover(
+                this.entry(key, t, {
+                  card: true,
+                  topAlign: false,
+                  title: h_flex()
+                    .w_full()
+                    .gap(5)
+                    .items_center()
+                    .child(div().min_w(0).truncate().text_size(12.5).font_medium().text_color(m.enabled ? t.foreground : t.muted).child(m.name))
+                    .child(this.badge(isHttp ? "HTTP" : "CLI", t, { color: isHttp ? t.accent : t.muted }))
+                    .when(hasEnv, (el) => el.child(this.badge("ENV", t, { color: t.done, bg: hexWithAlpha(t.done, "14") }))),
+                  details: [sub(m.url || [m.command, ...(m.args || [])].join(" "))],
+                  side: h_flex()
+                    .gap(10)
+                    .flex_none()
+                    .items_center()
+                    .child(this.xButton(`${key}-x`, "移除", key, t, (cx) => this.mcpAct(["rm", m.name], cx)))
+                    .child(this.toggle(`${key}-on`, m.enabled, t, (cx) => this.mcpAct([m.enabled ? "off" : "on", m.name], cx))),
+                }),
+                key,
+              );
             }),
           )
-          .when(!this.mcp.length, (el) => el.child(none("还没有。加上后只有它能用。")))
+          .when(!this.mcp.length, (el) => el.child(this.hint("还没有添加专属 MCP。", t)))
           .child(
-            h_flex()
+            v_flex()
               .w_full()
-              .pt(4)
-              .gap(8)
-              .items_center()
-              .child(div().flex_1().min_w(0).child(this.line("mcp", this.mcpInput, t)))
-              .child(this.button("mcp-add", "添加", t, (cx) => this.addMcp(cx), { off: this.busy === "mcp" })),
+              .pt(2)
+              .gap(4)
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(8)
+                  .items_center()
+                  .child(div().flex_1().min_w(0).child(this.line("mcp", this.mcpInput, t)))
+                  .child(this.button("mcp-add", "添加", t, (cx) => this.addMcp(cx), { off: this.busy === "mcp" })),
+              )
+              .child(div().w_full().text_size(11).text_color(t.dim).child("支持 https://… 或 KEY=val npx -y …"))
+              .when(homeOnlyMcp, (el) =>
+                el.child(div().w_full().text_size(11).text_color(t.dim).child("当前 Agent 的自有 MCP 仅在 Bot 主目录生效")),
+              ),
           ),
       )
       .child(
         v_flex()
           .w_full()
-          .gap(4)
+          .gap(6)
           .child(this.heading(`${bot.name}自己的技能`, t, this.link("skills-open", "打开目录", t, () => exec("sh", ["-c", 'mkdir -p "$1" && open "$1"', "sh", `${this.persona.home}/skills`]))))
           .children(
             this.skills.map((sk) =>
               this.entry(`skill-${sk.name}`, t, {
+                card: true,
                 title: sk.name,
-                details: [div().w_full().truncate().text_size(12).text_color(t.muted).child(sk.description || "")],
+                details: [div().w_full().text_size(11.5).text_color(t.muted).child(sk.description || "")],
               }),
             ),
           )
-          .when(!this.skills.length, (el) => el.child(none("还没有。把技能文件夹放进目录就能用，它派出的 Agent 也能用。"))),
+          .when(!this.skills.length, (el) =>
+            el.child(this.hint("还没有。把技能文件夹放进目录就能用，它派出的 Agent 也能用。", t)),
+          ),
       )
       .when(this.inherited.length > 0, (el) =>
         el.child(
           v_flex()
             .w_full()
-            .gap(4)
-            .child(this.heading("Agent 全局自带的 MCP", t))
-            .child(div().w_full().text_size(12.5).text_color(t.muted).child(this.inherited.join("、"))),
+            .gap(6)
+            .child(this.heading("Agent 全局自带的 MCP", t, div().text_size(11).text_color(t.dim).child(`${this.inherited.length} 个`)))
+            .child(
+              h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(5)
+                .children(
+                  this.inherited.map((name) =>
+                    div()
+                      .flex_none()
+                      .px(6)
+                      .py(2)
+                      .rounded(5)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.input)
+                      .text_size(11)
+                      .text_color(t.muted)
+                      .child(name),
+                  ),
+                ),
+            ),
         ),
       );
   }
@@ -669,15 +924,20 @@ export class BotSettings {
     const busy = this.busy === "restart";
     return h_flex()
       .w_full()
+      .p(10)
       .gap(10)
       .items_center()
-      .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(`重启${bot.name}后生效，对话会接着原来的。`))
+      .rounded(9)
+      .bg(hexWithAlpha(t.accent, "14"))
+      .border_1()
+      .border_color(hexWithAlpha(t.accent, "40"))
+      .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(`重启${bot.name}后生效，对话会接着原来的。`))
       .child(this.button("bot-restart", busy ? "正在重启" : "现在重启", t, (cx) => this.restart(cx), { primary: true, off: busy }));
   }
 
   renderSelf(t) {
     if (this.editing) return this.renderSoul(t);
-    return v_flex().w_full().gap(24).child(this.renderSoul(t)).child(this.renderMemory(t));
+    return v_flex().w_full().gap(20).child(this.renderSoul(t)).child(this.renderMemory(t));
   }
 
   renderSoul(t) {
@@ -685,13 +945,14 @@ export class BotSettings {
       return v_flex()
         .w_full()
         .gap(10)
+        .child(this.heading("编辑 SOUL.md", t))
         .child(
           this.field(
             "soul",
             t,
             Textarea.new(this.soulInput)
               .w_full()
-              .h(440)
+              .h(340)
               .px(10)
               .py(8)
               .font_family(settings().font_family ?? "JetBrains Mono")
@@ -704,7 +965,7 @@ export class BotSettings {
             .w_full()
             .gap(8)
             .items_center()
-            .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child("正在运行的 Bot 会马上收到更新"))
+            .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).child("正在运行的 Bot 会马上收到更新"))
             .child(this.button("soul-cancel", "取消", t, (cx) => {
               this.soulInput.set_value(this.persona.soul || "");
               this.soulDirty = false;
@@ -719,34 +980,76 @@ export class BotSettings {
             ),
         );
     }
+    const fullSoul = String(this.persona.soul || "").replace(/^\s*# .*\n+/, "").trim();
+    const soulLines = fullSoul ? fullSoul.split(/\r?\n/) : [];
+    const soulIsLong = soulLines.length > 5 || fullSoul.length > 220;
+    const shownSoul = this.soulExpanded || !soulIsLong ? fullSoul : soulLines.slice(0, 4).join("\n").slice(0, 220);
     return v_flex()
       .w_full()
       .gap(6)
       .child(
-        this.heading("人设", t, this.link("soul-edit", "编辑", t, (cx) => {
-          this.editing = true;
-          cx.timer.after(40, () => this.soulInput.focus());
-        })),
+        this.heading(
+          "人设（SOUL.md）",
+          t,
+          h_flex()
+            .gap(10)
+            .flex_none()
+            .items_center()
+            .when(soulIsLong, (el) =>
+              el.child(
+                this.link("soul-toggle", this.soulExpanded ? "收起" : "展开全文", t, () => {
+                  this.soulExpanded = !this.soulExpanded;
+                }),
+              ),
+            )
+            .child(
+              this.link("soul-edit", "编辑", t, (cx) => {
+                this.editing = true;
+                cx.timer.after(40, () => this.soulInput.focus());
+              }),
+            ),
+        ),
       )
       .child(
-        div()
-          .w_full()
-          .text_size(12.5)
-          .text_color(t.foreground)
-          .child(
-            this.persona.soul?.trim()
-              ? TextView.markdown(`soul-${this.bot.id}`, this.persona.soul.replace(/^\s*# .*\n+/, "")).selectable()
-              : this.hint("还没写人设。", t),
-          ),
+        this.sectionCard(
+          t,
+          div()
+            .w_full()
+            .text_size(12.5)
+            .text_color(t.foreground)
+            .child(
+              fullSoul
+                ? TextView.markdown(
+                    `soul-${this.bot.id}-${this.soulExpanded ? "full" : "short"}`,
+                    !this.soulExpanded && soulIsLong ? `${shownSoul.replace(/[，。、；：,\s]+$/, "")}…` : shownSoul,
+                  ).selectable()
+                : this.hint("还没写人设。", t),
+            ),
+        ),
       );
   }
 
   renderMemory(t) {
     const facts = parseMemoryFacts(this.persona.memory || "");
+    const kindColor = {
+      Rule: t.blocked,
+      Prefers: t.accent,
+      Decided: t.done,
+      Lesson: t.working,
+      Fact: t.muted,
+    };
     return v_flex()
       .w_full()
       .gap(6)
-      .child(this.heading("记忆", t))
+      .child(
+        this.heading(
+          "记忆",
+          t,
+          facts.length > 1
+            ? this.link("memory-tidy", this.busy === "tidy" ? "整理中…" : "整理去重", t, (cx) => this.tidyMemory(cx))
+            : null,
+        ),
+      )
       .child(
         h_flex()
           .w_full()
@@ -755,72 +1058,217 @@ export class BotSettings {
           .child(div().flex_1().min_w(0).child(this.line("fact", this.factInput, t)))
           .child(this.button("fact-add", "记住", t, (cx) => this.addFact(cx), { off: this.busy === "memory" })),
       )
-      .when(!facts.length, (el) => el.child(this.hint("还没有长期记忆。它在对话里学到的偏好和教训也会出现在这里。", t)))
-      .children(
-        facts.map((fact, i) => {
-          const key = `fact-${i}`;
-          return this.hover(h_flex().id(key).w_full().py(8).gap(8).items_start(), key)
-            .when(i > 0, (el) => el.border_t(1).border_color(t.border))
-            .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(fact))
-            .child(this.xButton(`${key}-x`, "忘记这条", key, t, (cx) => this.saveMemory(removeMemoryFactByIndex(this.persona.memory, i), cx)));
-        }),
+      .when(!facts.length, (el) =>
+        el.child(this.sectionCard(t, this.hint("还没有长期记忆。它在对话里学到的偏好和教训也会出现在这里。", t))),
+      )
+      .when(facts.length > 0, (el) =>
+        el.child(
+          v_flex()
+            .w_full()
+            .rounded(10)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .children(
+              facts.map((fact, i) => {
+                const key = `fact-${i}`;
+                const meta = parseMemoryFactMeta(fact);
+                const kc = meta.kind ? kindColor[meta.kind] || t.muted : null;
+                return this.hover(
+                  h_flex().id(key).w_full().px(10).py(8).gap(8).items_start(),
+                  key,
+                )
+                  .when(i > 0, (e2) => e2.border_t(1).border_color(t.border))
+                  .child(
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(3)
+                      .when(Boolean(meta.kind || meta.date), (e2) =>
+                        e2.child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .when(Boolean(meta.kind), (e3) =>
+                              e3.child(this.badge(meta.kind, t, { color: kc, bg: hexWithAlpha(kc, "16") })),
+                            )
+                            .when(Boolean(meta.date), (e3) =>
+                              e3.child(div().text_size(10.5).text_color(t.dim).child(meta.date)),
+                            ),
+                        ),
+                      )
+                      .child(div().w_full().text_size(12.5).text_color(t.foreground).child(meta.text)),
+                  )
+                  .child(this.xButton(`${key}-x`, "忘记这条", key, t, (cx) => this.saveMemory(removeMemoryFactByIndex(this.persona.memory, i), cx)));
+              }),
+            ),
+        ),
       );
   }
 
   renderSettings(t, bot) {
+    const iconKeys = Object.keys(AVATAR_ICONS);
+    const agentRows = [];
+    for (let i = 0; i < BOT_AGENT_CATALOG.length; i += 3) {
+      agentRows.push(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .children(
+            BOT_AGENT_CATALOG.slice(i, i + 3).map((a) =>
+              this.chip(`agent-${a.id}`, bot.agent === a.id, t, (cx) => this.switchAgent(a.id, cx))
+                .flex_1()
+                .min_w(0)
+                .justify_center()
+                .child(a.tint ? svg(a.icon).size(12.5).text_color(bot.agent === a.id ? t.foreground : t.muted) : image(a.icon).w(12.5).h(12.5))
+                .child(div().truncate().text_size(11.5).child(a.name)),
+            ),
+          ),
+      );
+    }
     return v_flex()
       .w_full()
-      .gap(24)
+      .gap(14)
       .when(this.needsRestart, (el) => el.child(this.restartRow(t, bot)))
       .child(
         v_flex()
           .w_full()
-          .gap(8)
-          .child(this.heading("头像", t))
+          .gap(5)
+          .child(this.heading("名称与标识色", t))
           .child(
-            h_flex()
-              .w_full()
-              .flex_wrap()
-              .gap(6)
-              .children(
-                MASCOT_CODES.map((code) => {
-                  const avatar = `mascot:${code}`;
-                  return div()
-                    .id(`mascot-${code}`)
-                    .p(2)
-                    .rounded(10)
-                    .border(1.5)
-                    .border_color(bot.avatar === avatar ? t.accent : "#00000000")
-                    .cursor_pointer()
-                    .hover((s) => s.bg(t.hover))
-                    .on_click((_e, cx) => this.update(["--avatar", avatar], cx))
-                    .child(avatarOf({ avatar }, 34, t, 8));
-                }),
-              ),
+            this.sectionCard(
+              t,
+              h_flex()
+                .w_full()
+                .gap(8)
+                .items_center()
+                .child(div().flex_1().min_w(0).child(this.line("name", this.nameInput, t)))
+                .child(this.button("name-save", "保存", t, (cx) => this.saveName(cx), { off: this.busy === "update" })),
+              h_flex()
+                .w_full()
+                .gap(6)
+                .items_center()
+                .children(
+                  BOT_PALETTE.map((col, idx) =>
+                    div()
+                      .id(`set-col-${idx}`)
+                      .size(22)
+                      .flex()
+                      .flex_none()
+                      .items_center()
+                      .justify_center()
+                      .rounded(99)
+                      .cursor_pointer()
+                      .border(1.5)
+                      .border_color(bot.color === col ? t.foreground : "#00000000")
+                      .on_click((_e, cx) => bot.color !== col && this.update(["--color", col], cx))
+                      .child(div().size(14).rounded(99).bg(col)),
+                  ),
+                ),
+            ),
           ),
       )
       .child(
         v_flex()
           .w_full()
-          .gap(8)
-          .child(this.heading("用哪个 Agent", t))
+          .gap(5)
           .child(
-            h_flex()
-              .w_full()
-              .flex_wrap()
-              .gap(6)
-              .children(
-                BOT_AGENT_CATALOG.map((a) =>
-                  this.chip(`agent-${a.id}`, bot.agent === a.id, t, (cx) => bot.agent !== a.id && this.update(["--agent", a.id, "--model", ""], cx)).child(a.name),
-                ),
+            this.heading(
+              "头像",
+              t,
+              this.link(
+                "avatars-toggle",
+                this.avatarsExpanded ? "收起形象" : `展开 ${MASCOT_CODES.length} 个形象`,
+                t,
+                () => {
+                  this.avatarsExpanded = !this.avatarsExpanded;
+                },
               ),
+            ),
           )
-          .child(this.hint("切换后，下次启动生效，并从新对话开始。人设和记忆不变。", t)),
+          .child(
+            this.sectionCard(
+              t,
+              h_flex()
+                .w_full()
+                .gap(5)
+                .items_center()
+                .children(
+                  iconKeys.map((key) =>
+                    div()
+                      .id(`avatar-icon-${key}`)
+                      .p(2)
+                      .rounded(8)
+                      .border(1.5)
+                      .border_color(bot.avatar === key ? t.accent : "#00000000")
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => this.update(["--avatar", key], cx))
+                      .child(avatarOf({ avatar: key, color: bot.color }, 28, t, 6)),
+                  ),
+                )
+                .when(!this.avatarsExpanded && Boolean(mascotPath(bot.avatar)), (el) =>
+                  el
+                    .child(div().w(1).h(18).mx(2).flex_none().bg(t.border))
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .items_center()
+                        .child(
+                          div()
+                            .p(1.5)
+                            .rounded(8)
+                            .border(1.5)
+                            .border_color(t.accent)
+                            .child(avatarOf({ avatar: bot.avatar, color: bot.color }, 28, t, 6)),
+                        )
+                        .child(div().text_size(11).text_color(t.dim).child("当前形象")),
+                    ),
+                ),
+              this.avatarsExpanded
+                ? v_flex()
+                    .w_full()
+                    .pt(2)
+                    .gap(5)
+                    .child(div().text_size(11).text_color(t.dim).child("形象"))
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(4)
+                        .children(
+                          MASCOT_CODES.map((code) => {
+                            const avatar = `mascot:${code}`;
+                            return div()
+                              .id(`mascot-${code}`)
+                              .p(1.5)
+                              .rounded(8)
+                              .border(1.5)
+                              .border_color(bot.avatar === avatar ? t.accent : "#00000000")
+                              .cursor_pointer()
+                              .hover((s) => s.bg(t.hover))
+                              .on_click((_e, cx) => this.update(["--avatar", avatar], cx))
+                              .child(avatarOf({ avatar, color: bot.color }, 28, t, 6));
+                          }),
+                        ),
+                    )
+                : null,
+            ),
+          ),
       )
       .child(
         v_flex()
           .w_full()
-          .gap(8)
+          .gap(5)
+          .child(this.heading("用哪个 Agent", t))
+          .child(v_flex().w_full().gap(6).children(agentRows))
+          .child(div().w_full().text_size(11).text_color(t.dim).child("切换后重启生效并开启新对话，人设和记忆不变。")),
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .gap(5)
           .child(this.heading("模型", t))
           .child(
             h_flex()
@@ -832,33 +1280,45 @@ export class BotSettings {
               )
               .child(this.button("model-save", "保存", t, (cx) => this.saveModel(cx), { off: this.busy === "update" })),
           )
-          .child(this.hint("它派出的支线也用这个模型。", t)),
+          .child(div().w_full().text_size(11).text_color(t.dim).child("留空使用默认模型；它派出的支线也用这个模型。")),
       )
       .child(
         v_flex()
           .w_full()
-          .gap(8)
+          .gap(5)
           .child(this.heading("文件", t))
           .child(
-            div()
-              .w_full()
-              .font_family(settings().font_family ?? "JetBrains Mono")
-              .text_size(11.5)
-              .text_color(t.muted)
-              .child(String(this.persona.home || "").replace(home(), "~")),
-          )
-          .child(h_flex().child(this.button("open-home", "在访达中打开", t, () => exec("open", [this.persona.home])))),
+            this.sectionCard(
+              t,
+              div()
+                .w_full()
+                .truncate()
+                .font_family(settings().font_family ?? "JetBrains Mono")
+                .text_size(11.5)
+                .text_color(t.muted)
+                .child(String(this.persona.home || "").replace(home(), "~")),
+              h_flex().child(this.button("open-home", "在访达中打开", t, () => exec("open", [this.persona.home]))),
+            ),
+          ),
       )
       .child(
-        h_flex()
+        v_flex()
           .w_full()
-          .pt(16)
-          .gap(10)
-          .items_center()
-          .border_t(1)
-          .border_color(t.border)
-          .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(this.confirmDelete ? "它和它的支线都会停掉" : "删除后，人设和记忆可从回收目录找回"))
-          .child(this.button("delete-bot", this.confirmDelete ? "再点一次删除" : "删除", t, (cx) => this.remove(cx), { danger: true })),
+          .gap(5)
+          .child(this.heading("危险操作", t))
+          .child(
+            h_flex()
+              .w_full()
+              .p(12)
+              .gap(10)
+              .items_center()
+              .rounded(10)
+              .bg(hexWithAlpha(t.blocked, "0D"))
+              .border_1()
+              .border_color(hexWithAlpha(t.blocked, "33"))
+              .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(this.confirmDelete ? "它和它的支线都会停掉" : "删除后，人设和记忆可从回收目录找回"))
+              .child(this.button("delete-bot", this.confirmDelete ? "再点一次删除" : "删除", t, (cx) => this.remove(cx), { danger: true })),
+          ),
       );
   }
 
@@ -879,7 +1339,31 @@ export class BotSettings {
         );
     }
     const view = botView(bot, { terminals: terminals(), agents: agents(), bots: this.bots });
-    const tone = view.tone === "needs" ? t.blocked : view.tone === "done" ? t.done : t.muted;
+    const statusDot =
+      view.tone === "needs"
+        ? t.blocked
+        : view.tone === "working"
+          ? t.working
+          : view.tone === "done"
+            ? t.done
+            : view.tone === "waiting"
+              ? t.accent
+              : t.dim;
+    const toneText = view.tone === "needs" ? t.blocked : view.tone === "done" ? t.done : view.tone === "working" ? t.working : t.muted;
+    const shortStatus =
+      view.tone === "idle"
+        ? "空闲"
+        : view.tone === "off"
+          ? bot.machine
+            ? `远端 · ${bot.machine}`
+            : "未启动"
+          : view.text;
+    const agentLabel = BOT_AGENT_CATALOG.find((a) => a.id === bot.agent)?.name || bot.agent;
+    const needsCount = view.tasks.filter((k) => k.state === "needs").length + (view.term?.status === "blocked" ? 1 : 0);
+    const runningCount = view.tasks.filter((k) => k.state === "working").length;
+    const toolsCount = this.mcp.length + this.skills.length;
+    const factCount = parseMemoryFacts(this.persona.memory || "").length;
+    const tabCount = (key) => (key === "now" ? runningCount : key === "tools" ? toolsCount : key === "self" ? factCount : 0);
     const page =
       this.tab === "tools"
         ? this.renderTools(t, bot)
@@ -897,16 +1381,46 @@ export class BotSettings {
           .px(16)
           .pt(14)
           .pb(12)
-          .gap(12)
+          .gap(11)
           .items_center()
-          .child(avatarOf(bot, 38, t, 10))
+          .child(avatarOf(bot, 36, t, 10))
           .child(
             v_flex()
               .flex_1()
               .min_w(0)
-              .gap(1)
-              .child(div().w_full().truncate().text_size(15).font_semibold().text_color(t.foreground).child(bot.name))
-              .child(div().w_full().truncate().text_size(12).text_color(tone).child(view.text)),
+              .gap(2)
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(6)
+                  .items_center()
+                  .child(div().min_w(0).truncate().text_size(14.5).font_semibold().text_color(t.foreground).child(bot.name))
+                  .child(
+                    this.badge(
+                      bot.model ? `${agentLabel} · ${bot.model}` : agentLabel,
+                      t,
+                      { color: t.muted },
+                    ),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(5)
+                  .items_center()
+                  .child(div().size(6).flex_none().rounded(3).bg(statusDot))
+                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(toneText).child(shortStatus)),
+              ),
+          )
+          .when(Boolean(view.term), (el) =>
+            el.child(
+              h_flex()
+                .flex_none()
+                .gap(5)
+                .items_center()
+                .child(this.smallIconButton("hdr-term", "terminal", "聚焦 Bot 终端", t, () => run("agent.focus", { terminal: view.term.address })))
+                .child(this.smallIconButton("hdr-restart", "refresh", "重启 Bot（保留对话）", t, (cx) => this.restart(cx), { off: this.busy === "restart" || view.term?.status === "working" })),
+            ),
           ),
       )
       .child(
@@ -914,14 +1428,19 @@ export class BotSettings {
           .w_full()
           .flex_none()
           .px(16)
-          .gap(18)
+          .gap(16)
           .border_b(1)
           .border_color(t.border)
           .children(
-            TABS.map(([key, label]) =>
-              div()
+            TABS.map(([key, label]) => {
+              const count = tabCount(key);
+              const alertNow = key === "now" && needsCount > 0;
+              return h_flex()
                 .id(`page-${key}`)
-                .h(32)
+                .h(34)
+                .gap(5)
+                .flex_none()
+                .items_center()
                 .cursor_pointer()
                 .text_size(12.5)
                 .border_b(2)
@@ -932,8 +1451,10 @@ export class BotSettings {
                   this.tab = key;
                   cx.notify();
                 })
-                .child(div().pt(6).child(label)),
-            ),
+                .child(label)
+                .when(alertNow, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.blocked)))
+                .when(!alertNow && count > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(count))));
+            }),
           ),
       )
       .child(
@@ -944,7 +1465,7 @@ export class BotSettings {
           .w_full()
           .overflow_y_scrollbar()
           .mode("always")
-          .child(div().w_full().px(16).pt(14).pb(24).child(page)),
+          .child(div().w_full().px(16).pt(12).pb(32).child(page)),
       );
   }
 }

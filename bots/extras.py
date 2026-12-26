@@ -28,7 +28,7 @@ def ensure_log(conn: sqlite3.Connection) -> None:
         """
         CREATE TABLE IF NOT EXISTS bot_log (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          bot_id TEXT NOT NULL,
+          bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
           kind TEXT NOT NULL,
           title TEXT NOT NULL,
           state TEXT NOT NULL,
@@ -101,6 +101,12 @@ def log_get(conn: sqlite3.Connection, log_id: int) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+def log_delete_bot(conn: sqlite3.Connection, bot_id: str) -> None:
+    ensure_log(conn)
+    with conn:
+        conn.execute("DELETE FROM bot_log WHERE bot_id = ?", (bot_id,))
+
+
 # ── MCP servers of one bot: `<home>/mcp.json`, written out in each agent's own format ──
 
 
@@ -125,9 +131,16 @@ def parse_server(text: str, name: str | None = None) -> dict[str, Any]:
     """`https://host/mcp` or `KEY=value npx -y some-server`."""
     text = text.strip()
     if re.match(r"https?://", text):
-        host = re.sub(r"^https?://", "", text).split("/")[0].split(":")[0]
-        parts = [p for p in host.split(".") if p not in ("www", "mcp", "api", "com", "cn", "ai", "io", "app", "dev")]
-        guess, server = (parts[-1] if parts else host), {"url": text}
+        hostport = re.sub(r"^https?://", "", text).split("/")[0]
+        host, _, port = hostport.partition(":")
+        if host in ("127.0.0.1", "localhost", "0.0.0.0"):
+            guess = f"local-{port}" if port.isdigit() else "local"
+        elif re.fullmatch(r"\d+(?:\.\d+){3}", host):
+            guess = f"ip-{host.replace('.', '-')}"
+        else:
+            parts = [p for p in host.split(".") if p not in ("www", "mcp", "api", "com", "cn", "ai", "io", "app", "dev")]
+            guess = parts[-1] if parts else host
+        server = {"url": text}
     else:
         words = shlex.split(text)
         env = {}
@@ -190,7 +203,7 @@ def mcp_flags(agent: str, home: str) -> list[str]:
     on = [s for s in mcp_list(home) if s.get("enabled")]
     if not on:
         return []
-    if agent == "claude":
+    if agent in ("claude", "pi"):
         return ["--mcp-config", os.path.join(home, ".mcp.json")]
     if agent == "codex":
         out = []
@@ -198,6 +211,10 @@ def mcp_flags(agent: str, home: str) -> list[str]:
             for key in ("url", "command", "args"):
                 if key in s:
                     out += ["-c", f"mcp_servers.{s['name']}.{key}={json.dumps(s[key], ensure_ascii=False)}"]
+            env = s.get("env")
+            if isinstance(env, dict) and env:
+                for ek, ev in sorted(env.items()):
+                    out += ["-c", f"mcp_servers.{s['name']}.env.{ek}={json.dumps(str(ev), ensure_ascii=False)}"]
         return out
     return []
 
@@ -273,3 +290,14 @@ def schedule_list(bot_id: str) -> list[dict[str, Any]]:
 
 def schedule_remove(job_id: str) -> None:
     _sched("rm", job_id)
+
+
+def schedule_clear_bot(bot_id: str) -> int:
+    removed = 0
+    for j in schedule_list(bot_id):
+        try:
+            schedule_remove(j["id"])
+            removed += 1
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+    return removed

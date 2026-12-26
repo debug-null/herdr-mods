@@ -93,17 +93,23 @@ def label_target(value: str | None, now_ms: int | None = None) -> str | None:
 
 
 def launch_argv(
-    agent: str, *, model: str | None = None, session_id: str | None = None, task: str | None = None,
+    agent: str, *, model: str | None = None, effort: str | None = None, session_id: str | None = None, task: str | None = None,
     mcp: list[str] | None = None,
 ) -> list[str]:
     """argv for an interactive agent; every CLI takes its first message differently."""
     agent = (agent or "opencode").strip().lower()
     model = model if model and model != "default" else None
+    effort = (effort or "").strip() or None
     argv = [agent, *(mcp or [])]
     if agent == "codex" and session_id:
         argv += ["resume"]
     if model:
         argv += ["-m" if agent == "codex" else "--model", model]
+    if effort:
+        if agent == "claude":
+            argv += ["--effort", effort]
+        elif agent in ("omp", "pi"):
+            argv += ["--thinking", effort]
     if session_id:
         argv += {
             "opencode": ["--session", session_id],
@@ -242,12 +248,44 @@ def _accept_home_trust(addr: str) -> None:
         time.sleep(0.5)
 
 
+READY_PROMPT_RE = re.compile(r"(Ask anything|Ask Devin|^[❯›❭>]\s)", re.M)
+
+
 def _wait_agent(addr: str, timeout: float = 20.0) -> dict[str, Any]:
-    """Prove the launched agent is actually running instead of reporting success blindly."""
+    """Prove the launched agent is running and briefly wait until its TUI is ready."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         term = get_terminal(addr)
+        if term and term.get("state") == "finished":
+            try:
+                tail = hc("read", addr, "--lines", "12").strip()
+            except CollabError:
+                tail = ""
+            if tail:
+                raise CollabError(f"Agent 启动后就退出了：\n{tail}")
+            break
         if term and term.get("state") == "live" and agent_running(term):
+            # If the agent has not reported status yet, give its TUI up to 2s to draw a prompt
+            # so an immediate `hc send` is not swallowed during startup.
+            if not (term.get("status") or {}).get("state"):
+                for _ in range(4):
+                    try:
+                        screen = hc("read", addr, "--lines", "12")
+                    except CollabError:
+                        break
+                    if READY_PROMPT_RE.search(screen or ""):
+                        break
+                    time.sleep(0.5)
+                    latest = get_terminal(addr)
+                    if latest and latest.get("state") == "finished":
+                        tail = (screen or "").strip()
+                        raise CollabError(
+                            f"Agent 启动后就退出了：\n{tail}"
+                            if tail
+                            else "终端开了但 Agent 没跑起来——多半是模型名或启动参数不认"
+                        )
+                    if latest and (latest.get("status") or {}).get("state"):
+                        return latest
             return term
         time.sleep(0.5)
     raise CollabError(
@@ -292,6 +330,15 @@ def close_bot(conn: sqlite3.Connection, bot: dict[str, Any]) -> dict[str, Any]:
     return {"closed": closed}
 
 
+def _reveal_inspector() -> None:
+    """Keep `herdr-bot open --focus` aligned with clicking a bot in the sidebar."""
+    try:
+        app_do("layout.select", stack="panel-body", child="bot-inspector")
+        app_do("layout.show", id="panel")
+    except CollabError:
+        pass
+
+
 def open_bot(
     conn: sqlite3.Connection, bot: dict[str, Any], *, task: str | None = None, focus: bool = False
 ) -> dict[str, Any]:
@@ -303,7 +350,17 @@ def open_bot(
         if task:
             hc("send", term["address"], "\n\n".join(x for x in (_rules_notice(conn, bot), task) if x))
             _mark_rules_seen(conn, bot)
-        return _place(term, created=False)
+        place = _place(term, created=False)
+        if focus:
+            try:
+                if place.get("space"):
+                    app_do("space.select", id=place["space"])
+                if place.get("tab"):
+                    app_do("tab.select", id=place["tab"])
+            except CollabError:
+                pass
+            _reveal_inspector()
+        return place
 
     chat = db.get_chat(conn, f"home-{bot['id']}") or {}
     started = chat.get("session_started") and chat.get("session_id")
@@ -316,6 +373,7 @@ def open_bot(
     argv = launch_argv(
         bot["agent"],
         model=bot.get("model"),
+        effort=bot.get("effort"),
         session_id=chat.get("session_id") if started else None,
         task=task,
         mcp=extras.mcp_flags(bot["agent"], _home(bot)),
@@ -327,7 +385,17 @@ def open_bot(
         _accept_home_trust(term["address"])
         _mark_rules_seen(conn, bot)
         _wait_agent(term["address"])
-        return _place(term, created=False)
+        place = _place(term, created=False)
+        if focus:
+            try:
+                if place.get("space"):
+                    app_do("space.select", id=place["space"])
+                if place.get("tab"):
+                    app_do("tab.select", id=place["tab"])
+            except CollabError:
+                pass
+            _reveal_inspector()
+        return place
 
     space = next((s["id"] for s in _app_spaces() if s["id"] == chat.get("space_id")), None)
     place = {"folder": _home(bot), "argv": argv, "focus": focus}
@@ -346,6 +414,8 @@ def open_bot(
     _accept_home_trust(addr)
     _mark_rules_seen(conn, bot)
     _wait_agent(addr)
+    if focus:
+        _reveal_inspector()
     return {"terminal": addr, "space": made.get("space"), "tab": made.get("tab"), "created": True}
 
 
@@ -458,7 +528,38 @@ def _skills_text(bot: dict[str, Any]) -> str:
     return "\n\n可用技能（任务匹配或被点名时，先读对应文件再动手）：\n" + "\n".join(rows) if rows else ""
 
 
-def side_task_prompt(owner: str, title: str, task: str, *, write: bool, skills: str = "") -> str:
+_PRIORITY_MEM_RE = re.compile(r"\b(Rule|Prefers|Decided)\s*[:：]", re.I)
+
+
+def _memory_rules_text(bot: dict[str, Any]) -> str:
+    """Carry the bot's distilled rules and preferences into side tasks."""
+    raw = db._read_text(os.path.join(_home(bot), "MEMORY.md"), "")
+    primary: list[str] = []
+    other: list[str] = []
+    for line in raw.splitlines():
+        m = re.match(r"^\s*[-*]\s+(.+)$", line)
+        if not m:
+            continue
+        item = f"- {m.group(1).strip()}"
+        if _PRIORITY_MEM_RE.search(m.group(1)):
+            primary.append(item)
+        else:
+            other.append(item)
+    rows: list[str] = []
+    total = 0
+    for item in (primary + other)[:12]:
+        if total + len(item) > 1200:
+            break
+        rows.append(item)
+        total += len(item) + 1
+    if not rows:
+        return ""
+    return f"\n\n来自「{bot['name']}」的长期规则与偏好（动手时遵守）：\n" + "\n".join(rows)
+
+
+def side_task_prompt(
+    owner: str, title: str, task: str, *, write: bool, skills: str = "", memory: str = ""
+) -> str:
     scope = (
         "可以修改这个目录里的代码，但不要提交、推送或切换分支；"
         "动手前先看 git status，已有的未提交改动是别人的，不要覆盖或还原；改完要实际验证"
@@ -466,7 +567,7 @@ def side_task_prompt(owner: str, title: str, task: str, *, write: bool, skills: 
         else "只读：不要修改任何文件，不要提交、推送或切换分支"
     )
     return (
-        f"你是「{owner}」派出的支线，标题：{title}\n\n{task.strip()}{skills}\n\n"
+        f"你是「{owner}」派出的支线，标题：{title}\n\n{task.strip()}{memory}{skills}\n\n"
         "规则：\n"
         f"- {scope}。\n"
         "- 只做这一件事，不要再启动其他 agent 或派支线。\n"
@@ -488,6 +589,7 @@ def spawn(
     agent: str | None = None,
     model: str | None = None,
     write: bool = False,
+    include_memory: bool = True,
 ) -> dict[str, Any]:
     term = caller()
     bot = resolve_bot(conn, owner) if owner else calling_bot(conn, term)
@@ -499,7 +601,11 @@ def spawn(
         raise CollabError(f"目录不存在：{folder}")
     if folder == os.path.realpath(_home(bot)):
         raise CollabError("支线要在项目目录里干活，请用 --cwd 指定项目路径")
-    title = " ".join(title.split())[:40] or "支线"
+    clean_title = " ".join((title or "").split())[:40]
+    if not clean_title:
+        first_line = next((ln.strip() for ln in (task or "").splitlines() if ln.strip()), "")
+        clean_title = " ".join(first_line.split())[:24] or "支线"
+    title = clean_title
     if write:
         busy = next((k for k in side_tasks() if k["write"] and k["working"] and _overlap(k["cwd"], folder)), None)
         if busy:
@@ -508,11 +614,20 @@ def spawn(
                 f"相关的活用 herdr-bot follow \"{busy['title']}\" \"…\"，不相关的等它做完"
             )
     home = open_bot(conn, bot)
-    chosen = (agent or bot["agent"]).lower()
+    chosen = db._check_agent(agent or bot["agent"])
+    chosen_model = db._check_model(model) if model is not None else (bot.get("model") if chosen == bot["agent"] else None)
     argv = launch_argv(
         chosen,
-        model=model or (bot.get("model") if chosen == bot["agent"] else None),
-        task=side_task_prompt(bot["name"], title, task, write=write, skills=_skills_text(bot)),
+        model=chosen_model,
+        effort=bot.get("effort") if chosen == bot["agent"] else None,
+        task=side_task_prompt(
+            bot["name"],
+            title,
+            task,
+            write=write,
+            skills=_skills_text(bot),
+            memory=_memory_rules_text(bot) if include_memory else "",
+        ),
         mcp=extras.mcp_flags(chosen, _home(bot)),
     )
     labels = {"bot_owner": bot["id"], "bot_title": title, "space": home.get("space"), "bot_write": "1" if write else ""}

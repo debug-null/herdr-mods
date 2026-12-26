@@ -230,7 +230,14 @@ export default class ArchiveView extends View {
       this.restoringId = null;
       this.shelfLimit = SHELF_FIRST;
       this._seenVer = -1;
-      this._lastAppliedPx = -1;
+      this._appliedPx = null;
+      this._manualPx = (() => {
+        try {
+          return Number(localStorage.getItem("archive.shelf.manualPx") || 0) || null;
+        } catch {
+          return null;
+        }
+      })();
       this._prevCount = 0;
       try {
         const saved = localStorage.getItem("archive.shelf.opened");
@@ -240,13 +247,13 @@ export default class ArchiveView extends View {
       }
       if (checking()) return;
       this.loadShelfData(cx);
-      cx.timer.every(500, (cx) => {
+      cx.timer.every(300, (cx) => {
         const ver = shared(VERSION_KEY) || 0;
         if (ver !== this._seenVer) {
           this._seenVer = ver;
           this.loadShelfData(cx);
         } else {
-          this.syncShelfHeight();
+          this.syncShelfHeight(cx);
         }
       });
       cx.timer.every(30000, (cx) => cx.notify());
@@ -311,29 +318,58 @@ export default class ArchiveView extends View {
           this.restoringId = null;
         }
         if (this.mode === "shelf") {
-          this._lastAppliedPx = -1;
-          this.syncShelfHeight();
+          if (!this._manualPx) this._appliedPx = null;
+          this.syncShelfHeight(cx);
         }
         cx.notify();
       } catch {}
     });
   }
 
-  syncShelfHeight() {
+  syncShelfHeight(cx = null) {
     if (this.mode !== "shelf" || checking()) return;
     const node = findLayoutNode(layout(), SHELF_BLOCK_ID);
     if (!node) return;
-    const collapsedRail = isSidebarNarrow();
+    const livePx = Number(node.size?.px || 0);
+    if (isSidebarNarrow()) {
+      if (this._appliedPx !== 34 && (!livePx || Math.abs(livePx - 34) > 1)) {
+        this._appliedPx = 34;
+        run("layout.resize", { id: SHELF_BLOCK_ID, px: 34 });
+      }
+      return;
+    }
+    if (this._appliedPx !== null && livePx > 0 && Math.abs(livePx - this._appliedPx) > 3) {
+      this._appliedPx = livePx;
+      if (livePx <= 42) {
+        this.shelfOpen = false;
+        try {
+          localStorage.setItem("archive.shelf.opened", "false");
+        } catch {}
+      } else {
+        this.shelfOpen = true;
+        this._manualPx = Math.round(livePx);
+        try {
+          localStorage.setItem("archive.shelf.opened", "true");
+          localStorage.setItem("archive.shelf.manualPx", String(this._manualPx));
+        } catch {}
+      }
+      cx?.notify();
+      return;
+    }
     const effectiveOpen = this.shelfOpen && this.archives.length > 0;
     const sliced = sliceShelfRows(this.archives, this.shelfLimit);
-    const wantPx = computeShelfHeightPx({
-      open: effectiveOpen,
-      count: sliced.visible.length,
-      hasMore: sliced.remaining > 0,
-      collapsedRail,
-    });
-    if (this._lastAppliedPx !== wantPx && node.size?.px !== wantPx) {
-      this._lastAppliedPx = wantPx;
+    const wantPx = !effectiveOpen
+      ? 34
+      : this._manualPx && this._manualPx > 42
+        ? this._manualPx
+        : computeShelfHeightPx({
+            open: true,
+            count: sliced.visible.length,
+            hasMore: sliced.remaining > 0,
+            collapsedRail: false,
+          });
+    if (this._appliedPx !== wantPx && (!livePx || Math.abs(livePx - wantPx) > 1)) {
+      this._appliedPx = wantPx;
       run("layout.resize", { id: SHELF_BLOCK_ID, px: wantPx });
     }
   }
@@ -344,8 +380,8 @@ export default class ArchiveView extends View {
     try {
       localStorage.setItem("archive.shelf.opened", String(this.shelfOpen));
     } catch {}
-    this._lastAppliedPx = -1;
-    this.syncShelfHeight();
+    this._appliedPx = null;
+    this.syncShelfHeight(cx);
     cx.notify();
   }
 
@@ -394,8 +430,8 @@ export default class ArchiveView extends View {
     if (!archiveId) return;
     this.archives = this.archives.filter((a) => a.id !== archiveId);
     if (this.mode === "shelf") {
-      this._lastAppliedPx = -1;
-      this.syncShelfHeight();
+      if (!this._manualPx) this._appliedPx = null;
+      this.syncShelfHeight(cx);
     }
     cx.notify();
     cx.spawn(async (cx) => {
@@ -689,14 +725,16 @@ export default class ArchiveView extends View {
         );
     }
 
+    const livePx = Number(findLayoutNode(layout(), SHELF_BLOCK_ID)?.size?.px || 0);
     return v_flex()
       .id("archive-shelf-root")
       .size_full()
       .min_h(0)
       .bg(t.chrome)
-      .border_t(1)
+      .border_b(1)
       .border_color(t.border)
       .text_size(12.5)
+      .on_size_change((_size, cx) => this.syncShelfHeight(cx))
       .child(
         h_flex()
           .id("archive-shelf-header")
@@ -753,7 +791,11 @@ export default class ArchiveView extends View {
           ),
       )
       .when(this.shelfOpen && count > 0, (el) => {
-        const sliced = sliceShelfRows(this.archives, this.shelfLimit);
+        const visibleLimit = Math.max(
+          this.shelfLimit,
+          livePx > 42 ? Math.ceil(Math.max(0, livePx - 38) / 30) + 2 : this.shelfLimit,
+        );
+        const sliced = sliceShelfRows(this.archives, visibleLimit);
         const stepCount = Math.min(SHELF_MORE, sliced.remaining);
         return el.child(
           v_flex()
@@ -764,6 +806,7 @@ export default class ArchiveView extends View {
             .pb(4)
             .gap(1)
             .overflow_y_scrollbar()
+            .mode("always")
             .children(sliced.visible.map((rec) => this.renderShelfRow(rec, t)))
             .when(sliced.remaining > 0, (e2) =>
               e2.child(
@@ -781,9 +824,9 @@ export default class ArchiveView extends View {
                   .text_color(t.dim)
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .on_click((_e, cx) => {
-                    this.shelfLimit += SHELF_MORE;
-                    this._lastAppliedPx = -1;
-                    this.syncShelfHeight();
+                    this.shelfLimit = Math.max(this.shelfLimit, visibleLimit) + SHELF_MORE;
+                    if (!this._manualPx) this._appliedPx = null;
+                    this.syncShelfHeight(cx);
                     cx.notify();
                   })
                   .child(`显示更多 (+${stepCount})`)

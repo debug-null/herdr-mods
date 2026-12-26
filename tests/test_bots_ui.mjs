@@ -7,6 +7,7 @@ import {
   agentLeft,
   botView,
   homeTerminal,
+  lastOutput,
   linkedBot,
   mascotPath,
   shelfHeight,
@@ -15,6 +16,7 @@ import {
 } from "../mods/bots/helpers.js";
 import {
   appendMemoryFact,
+  parseMemoryFactMeta,
   parseMemoryFacts,
   removeMemoryFactByIndex,
 } from "../mods/bots/memory.js";
@@ -303,4 +305,36 @@ test("memory fact helpers parse, append, dedupe and remove bullets cleanly", () 
   const removed = removeMemoryFactByIndex(md, 1);
   assert.deepEqual(parseMemoryFacts(removed), ["事实 A", "星号事实"]);
   assert.match(removed, /^# MEMORY/);
+});
+
+test("parseMemoryFactMeta extracts optional date and kind prefix", () => {
+  assert.deepEqual(parseMemoryFactMeta("2026-12-26 Rule: 禁止强推"), {
+    date: "2026-12-26",
+    kind: "Rule",
+    text: "禁止强推",
+  });
+  assert.deepEqual(parseMemoryFactMeta("prefers：回答先给结论"), {
+    date: null,
+    kind: "Prefers",
+    text: "回答先给结论",
+  });
+  assert.deepEqual(parseMemoryFactMeta("2026-12-25 习惯使用中文"), {
+    date: "2026-12-25",
+    kind: null,
+    text: "习惯使用中文",
+  });
+  assert.deepEqual(parseMemoryFactMeta("普通记忆文本"), {
+    date: null,
+    kind: null,
+    text: "普通记忆文本",
+  });
+});
+
+test("lastOutput extracts both step lines and OpenCode spinner progress lines", () => {
+  assert.equal(lastOutput("idle\n✓ Read bots/collab.py\nprompt"), "✓ Read bots/collab.py");
+  assert.equal(
+    lastOutput("header\n⠸ 9 thoughts, 15 reads, 7 tools, 2 instructions\nfooter"),
+    "⠸ 9 thoughts, 15 reads, 7 tools, 2 instructions",
+  );
+  assert.equal(lastOutput("⏺ ~/github/herdr-mods\n"), "");
 });

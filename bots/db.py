@@ -848,6 +848,11 @@ def delete_bot(
         shutil.move(bdir, trash_dest)
     with conn:
         conn.execute("DELETE FROM bots WHERE id = ?", (bot_id,))
+        has_log = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_log'"
+        ).fetchone()
+        if has_log:
+            conn.execute("DELETE FROM bot_log WHERE bot_id = ?", (bot_id,))
     return trash_dest
 
 

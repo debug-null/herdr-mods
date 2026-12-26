@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
-from bots import db, templates
+from bots import db, extras, templates
 
 
 class BotsDbTests(unittest.TestCase):
@@ -277,6 +279,54 @@ class BotsDbTests(unittest.TestCase):
         chat = db.get_chat(self.conn, "home-chief")
         self.assertEqual(chat["space_id"], "sp999")
         self.assertEqual(chat["terminal_addr"], "t9")
+
+    def test_validate_agent_model_and_cascade_delete_bot_log(self):
+        with self.assertRaisesRegex(ValueError, "不认识这个 Agent"):
+            db.create_bot(self.conn, bots_root=self.bots_root, name="坏", agent="bogus")
+        with self.assertRaisesRegex(ValueError, "空格"):
+            db.create_bot(
+                self.conn,
+                bots_root=self.bots_root,
+                name="坏模型",
+                agent="claude",
+                model="claude opus",
+            )
+        bot = self._make_bot("alpha")
+        with self.assertRaisesRegex(ValueError, "不认识这个 Agent"):
+            db.update_bot(self.conn, bot_id=bot["id"], agent="bogus")
+        with self.assertRaisesRegex(ValueError, "空格"):
+            db.update_bot(self.conn, bot_id=bot["id"], model="bad model")
+
+        extras.log_add(self.conn, bot["id"], "task", "旧任务", state="blocked", terminal="t-1")
+        self.assertEqual(len(extras.log_list(self.conn, bot["id"])), 1)
+        db.delete_bot(self.conn, bots_root=self.bots_root, bot_id=bot["id"])
+        self.assertEqual(extras.log_list(self.conn, bot["id"]), [])
+        with self.assertRaisesRegex(ValueError, "没有这个 Bot"):
+            db.delete_bot(self.conn, bots_root=self.bots_root, bot_id="missing")
+
+    def test_cli_validation_errors_avoid_tracebacks(self):
+        bot_cli = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bots", "bot")
+        env = os.environ.copy()
+        env["HERDR_APP_HOME"] = self.app_home
+        env["HERDR_BOTS_DB"] = self.db_path
+        env["HERDR_BOTS_ROOT"] = self.bots_root
+        env["HERDR_APP_BIN"] = os.path.join(self.app_home, "no-such-herdr-app")
+        for args in (
+            ["create", "--name", "bad", "--agent", "bogus"],
+            ["update", "missing", "--name", "x"],
+            ["persona-get", "missing"],
+            ["persona-set", "missing", "--soul", "hi"],
+        ):
+            r = subprocess.run(
+                [sys.executable, bot_cli, *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("herdr-bot:", r.stderr, args)
+            self.assertNotIn("Traceback", r.stderr, args)
 
 
 if __name__ == "__main__":

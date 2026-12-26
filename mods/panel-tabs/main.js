@@ -28,8 +28,11 @@ export default class PanelTabs extends View {
     const root = layout();
     const active = find(root, "panel-body")?.active;
     const changes = shared("files-scm.summary")?.count ?? 0;
-    // A bot's inspector rides the same stack; name the tab after its space.
-    const botTab = active === "bot-inspector" ? [["bot-inspector", spaces().find((x) => x.active)?.name || "Bot"]] : [];
+    // A bot's inspector rides the same stack; keep the tab visible across its space.
+    const activeSpace = spaces().find((x) => x.active);
+    const botSpaces = shared("bots.spaces") || {};
+    const inBotSpace = Boolean(activeSpace && Object.values(botSpaces).includes(activeSpace.id));
+    const botTab = inBotSpace || active === "bot-inspector" ? [["bot-inspector", activeSpace?.name || "Bot"]] : [];
     return h_flex()
       .size_full()
       .px(12)
@@ -55,7 +58,17 @@ export default class PanelTabs extends View {
             .when(active !== id, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
             .on_click(() => run("layout.select", { stack: "panel-body", child: id }))
             .child(label)
-            .when(id === "files" && changes > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(changes)))),
+            .when(id === "files" && changes > 0, (el) =>
+              el.child(
+                div()
+                  .px(4)
+                  .rounded(4)
+                  .bg(t.raised)
+                  .text_size(10.5)
+                  .text_color(t.muted)
+                  .child(String(changes)),
+              ),
+            ),
         ),
       );
   }

@@ -157,8 +157,11 @@ def cmd_create(args: argparse.Namespace) -> int:
             color=args.color,
             soul=soul_in,
         )
-    finally:
         db.refresh_bot_homes(conn)
+    except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
         conn.close()
     _bump_ui()
     return _emit(bot, True)
@@ -181,8 +184,11 @@ def cmd_update(args: argparse.Namespace) -> int:
             color=args.color,
             machine=args.machine if args.machine is not None else "__UNSET__",
         )
-    finally:
         db.refresh_bot_homes(conn)
+    except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
         conn.close()
     _bump_ui()
     return _emit(bot, True)
@@ -270,6 +276,10 @@ def cmd_delete(args: argparse.Namespace) -> int:
             collab.close_bot(conn, bot)
         except collab.CollabError:
             pass  # 界面没开或已关闭，记录照样删
+        try:
+            extras.schedule_clear_bot(args.bot_id)
+        except Exception:
+            pass
         trash = db.delete_bot(conn, bot_id=args.bot_id)
         db.refresh_bot_homes(conn)
         return {"ok": True, "trash": trash}
@@ -290,13 +300,26 @@ def cmd_mark_read(args: argparse.Namespace) -> int:
 
 
 def cmd_persona_get(args: argparse.Namespace) -> int:
-    return _emit(db.read_persona(bot_id=args.bot_id), True)
+    conn = db.open_db()
+    try:
+        if not db.get_bot(conn, args.bot_id):
+            sys.stderr.write(f"herdr-bot: 没有这个 Bot：{args.bot_id}\n")
+            return 1
+        data = db.read_persona(bot_id=args.bot_id)
+    except (ValueError, KeyError) as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+    return _emit(data, True)
 
 
 def cmd_persona_set(args: argparse.Namespace) -> int:
-    payload = {}
-    if args.stdin_json:
-        payload = json.loads(sys.stdin.read() or "{}")
+    try:
+        payload = json.loads(sys.stdin.read() or "{}") if args.stdin_json else {}
+    except json.JSONDecodeError as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
     soul = payload.get("soul") if "soul" in payload else args.soul
     memory = payload.get("memory") if "memory" in payload else args.memory
     conn = db.open_db()
@@ -308,6 +331,9 @@ def cmd_persona_set(args: argparse.Namespace) -> int:
                 collab.tell_rules_changed(conn, db.get_bot(conn, args.bot_id))
             except collab.CollabError:
                 pass  # it is told with its next message instead
+    except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"herdr-bot: {exc}\n")
+        return 1
     finally:
         conn.close()
     _bump_ui()
@@ -341,15 +367,21 @@ def cmd_peers(_args: argparse.Namespace) -> int:
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
-    return _collab(lambda c: collab.ask(c, args.bot, _text(args), scheduled=args.scheduled))
+    rc = _collab(lambda c: collab.ask(c, args.bot, _text(args), scheduled=args.scheduled))
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_reply(args: argparse.Namespace) -> int:
-    return _collab(lambda c: collab.reply(c, args.bot, _text(args)))
+    rc = _collab(lambda c: collab.reply(c, args.bot, _text(args)))
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
-    return _collab(
+    rc = _collab(
         lambda c: collab.spawn(
             c,
             title=args.title,
@@ -359,24 +391,40 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             agent=args.agent,
             model=args.model,
             write=args.write,
+            include_memory=not args.no_memory,
         )
     )
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    return _collab(lambda c: collab.report(c, _text(args), blocked=args.blocked, options=args.option))
+    rc = _collab(lambda c: collab.report(c, _text(args), blocked=args.blocked, options=args.option))
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_follow(args: argparse.Namespace) -> int:
-    return _collab(lambda c: collab.follow(c, args.task, _text(args), owner=args.owner))
+    rc = _collab(lambda c: collab.follow(c, args.task, _text(args), owner=args.owner))
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_answer(args: argparse.Namespace) -> int:
-    return _collab(lambda c: collab.answer(c, args.log_id, _text(args)))
+    rc = _collab(lambda c: collab.answer(c, args.log_id, _text(args)))
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_restart(args: argparse.Namespace) -> int:
-    return _collab(lambda c: collab.restart(c, collab.resolve_bot(c, args.bot)))
+    rc = _collab(lambda c: collab.restart(c, collab.resolve_bot(c, args.bot)))
+    if rc == 0:
+        _bump_ui()
+    return rc
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
@@ -398,7 +446,10 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             extras.mcp_save(home, servers)
         return servers
 
-    return _collab(run)
+    rc = _collab(run)
+    if rc == 0 and args.action != "ls":
+        _bump_ui()
+    return rc
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
@@ -412,7 +463,10 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             extras.schedule_remove(args.value)
         return extras.schedule_list(bot["id"])
 
-    return _collab(run)
+    rc = _collab(run)
+    if rc == 0 and args.action != "ls":
+        _bump_ui()
+    return rc
 
 
 def cmd_tasks(_args: argparse.Namespace) -> int:
@@ -477,12 +531,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.set_defaults(func=func)
 
     sp_sw = sub.add_parser("spawn", help="派一个支线去项目目录里干活")
-    sp_sw.add_argument("--title", required=True)
+    sp_sw.add_argument("--title", default="")
     sp_sw.add_argument("--cwd")
     sp_sw.add_argument("--owner", help="派发者；在 Bot 终端里运行时自动识别")
     sp_sw.add_argument("--agent")
     sp_sw.add_argument("--model")
     sp_sw.add_argument("--write", action="store_true", help="允许修改代码（默认只读）")
+    sp_sw.add_argument("--no-memory", action="store_true", help="不附带该 Bot 的 MEMORY.md 规则与偏好")
     sp_sw.add_argument("text", help="完整任务；- 表示从 stdin 读")
     sp_sw.set_defaults(func=cmd_spawn)
 

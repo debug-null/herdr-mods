@@ -66,12 +66,16 @@ export function clockText(ms, nowMs = Date.now()) {
   return days <= 0 ? time : days === 1 ? `昨天 ${time}` : `${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 }
 
-/** The last thing an agent's screen says it did: its marked step lines, not its input box. */
+/** The last thing an agent's screen says it did: step lines or live spinner counters, not its input box. */
 export function lastOutput(screen = "") {
   const steps = String(screen || "")
     .split("\n")
     .map((x) => x.trim())
-    .filter((x) => /^[✓✗●⏺•→▸]\s+\S/.test(x) && !/^⏺ [~/]/.test(x));
+    .filter(
+      (x) =>
+        (/^[✓✗●⏺•→▸]\s+\S/.test(x) && !/^⏺ [~/]/.test(x)) ||
+        /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S/.test(x),
+    );
   return steps.pop() || "";
 }
 

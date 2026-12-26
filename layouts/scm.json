@@ -22,22 +22,29 @@
           "window_drag": true
         },
         {
-          "id": "bots-shelf",
-          "type": "block",
-          "content": {
-            "mod": "bots",
-            "props": {
-              "mode": "shelf"
-            }
-          },
-          "size": {
-            "px": 36
-          }
-        },
-        {
           "id": "sidebar-lists",
           "type": "column",
+          "divider": {
+            "width": 1,
+            "color": "border",
+            "hover": "accent",
+            "active": "accent"
+          },
           "children": [
+            {
+              "id": "bots-shelf",
+              "type": "block",
+              "content": {
+                "mod": "bots",
+                "props": {
+                  "mode": "shelf"
+                }
+              },
+              "size": {
+                "px": 200
+              },
+              "min": 36
+            },
             {
               "id": "spaces",
               "type": "block",
@@ -60,7 +67,8 @@
               },
               "size": {
                 "px": 34
-              }
+              },
+              "min": 34
             }
           ]
         },
@@ -81,7 +89,7 @@
                 }
               },
               "size": {
-                "px": 38
+                "px": 34
               }
             },
             {

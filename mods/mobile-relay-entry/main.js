@@ -1,6 +1,6 @@
 // Mobile Relay Entry — 侧栏入口：点击打开/聚焦 Mobile Relay 面板 tab。
 // 与 sched-entry 范式一致：状态点 + 名称，紧凑侧栏自适应。
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { checking, focused, layout, panes, run, spaces, theme,
   props,

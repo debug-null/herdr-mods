@@ -1,6 +1,24 @@
 // `- fact` lines in MEMORY.md.
 
 const BULLET_RE = /^\s*[-*]\s+(.+)$/;
+const META_RE = /^(?:(\d{4}-\d{2}-\d{2})\s+)?(?:(Rule|Prefers|Decided|Fact|Lesson)\s*[:：]\s*)?(.+)$/i;
+const KIND_CANON = {
+  rule: "Rule",
+  prefers: "Prefers",
+  decided: "Decided",
+  fact: "Fact",
+  lesson: "Lesson",
+};
+
+export function parseMemoryFactMeta(fact = "") {
+  const clean = String(fact || "").trim();
+  const m = META_RE.exec(clean);
+  if (!m) return { date: null, kind: null, text: clean };
+  const date = m[1] || null;
+  const kind = m[2] ? KIND_CANON[m[2].toLowerCase()] || m[2] : null;
+  const text = (m[3] || "").trim() || clean;
+  return { date, kind, text };
+}
 
 export function parseMemoryFacts(memoryMarkdown = "") {
   const out = [];
