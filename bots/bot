@@ -118,6 +118,10 @@ def cmd_show(args: argparse.Namespace) -> int:
         bot = detail["bot"]
         home = os.path.join(db.default_bots_root(), bot["id"])
         log = extras.log_list(conn, bot["id"])
+        bots_list = [
+            {**b, "role": db.bot_role(os.path.join(db.default_bots_root(), b["id"]))}
+            for b in db.list_bots(conn)
+        ]
     except KeyError:
         sys.stderr.write(f"herdr-bot: 未找到 Bot {args.bot_id}\n")
         return 1
@@ -126,6 +130,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     return _emit(
         {
             "bot": bot,
+            "bots": bots_list,
             "persona": detail["persona"],
             "templates": templates.list_templates(),
             "skills": detail["skills"],

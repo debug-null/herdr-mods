@@ -1,7 +1,7 @@
 // Shared Memory — Obsidian native panel for Herdr's Alma-style memory store (`herdr-mem`).
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { appHome, checking, exec, notify, panes, run, setShared, spaces, theme, window } from "herdr";
+import { appHome, checking, exec, notify, panes, run, setShared, shared, spaces, theme, window } from "herdr";
 
 const MEMORY_SUMMARY_KEY = "memory.summary";
 const kids = (arr) => arr.filter((x) => x !== null && x !== undefined && x !== false);
@@ -113,10 +113,13 @@ export default class MemoryPanel extends View {
 
   publishSummary(bundle) {
     const stats = bundle?.stats || {};
-    setShared(MEMORY_SUMMARY_KEY, {
+    const next = {
       total: Number(stats.memories?.total || 0),
       pendingProposals: Number(stats.projectCards?.pendingProposals || 0),
-    });
+    };
+    const prev = shared(MEMORY_SUMMARY_KEY);
+    if (prev && prev.total === next.total && prev.pendingProposals === next.pendingProposals) return;
+    setShared(MEMORY_SUMMARY_KEY, next);
   }
 
   refresh(cx) {

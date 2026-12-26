@@ -12,8 +12,6 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-import dream  # type: ignore  # noqa: E402
-import mcp_server  # type: ignore  # noqa: E402
 import store  # type: ignore  # noqa: E402
 
 
@@ -224,6 +222,8 @@ def _main() -> int:
     root = store.default_memory_root()
 
     if args.cmd == "mcp":
+        import mcp_server  # type: ignore
+
         return mcp_server.serve(root=root)
 
     owner_fallback = os.path.join(store.default_app_home(), "bots", "OWNER.md")
@@ -329,22 +329,27 @@ def _main() -> int:
                 raise FileNotFoundError(f"归档中未找到：{args.id}")
             _emit(res, as_json)
         elif args.cmd == "sleep":
-            _emit(
-                dream.run_sleep_with_dream(
-                    conn,
-                    root,
-                    trigger=args.trigger,
-                    dream=args.dream,
-                    if_due=args.if_due,
-                    daily_time=args.daily_time,
-                    ttl_days=args.ttl_days,
-                    archive_days=args.archive_days,
-                    dry_run=args.dry_run,
-                    model=args.model,
-                    effort=args.effort,
-                ),
-                as_json,
-            )
+            if not (args.dream or args.if_due or args.dry_run):
+                _emit(store.sleep_cleanup(conn, trigger=args.trigger, ttl_days=args.ttl_days, archive_days=args.archive_days), as_json)
+            else:
+                import dream  # type: ignore
+
+                _emit(
+                    dream.run_sleep_with_dream(
+                        conn,
+                        root,
+                        trigger=args.trigger,
+                        dream=args.dream,
+                        if_due=args.if_due,
+                        daily_time=args.daily_time,
+                        ttl_days=args.ttl_days,
+                        archive_days=args.archive_days,
+                        dry_run=args.dry_run,
+                        model=args.model,
+                        effort=args.effort,
+                    ),
+                    as_json,
+                )
         elif args.cmd == "card":
             if args.action == "ls":
                 _emit(store.card_list(conn), as_json)

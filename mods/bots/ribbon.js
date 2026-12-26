@@ -18,6 +18,7 @@ import {
   spaces,
   terminals,
   theme,
+  window,
 } from "herdr";
 import {
   BOTS_SPACES_KEY,
@@ -37,8 +38,7 @@ import { parseMemoryFacts } from "./memory.js";
 const shQuote = (v) => `'${String(v ?? "").replace(/'/g, `'\\''`)}'`;
 
 async function botCli(args) {
-  const line = ["python3", `${appHome()}/bots/bot`, ...args].map(shQuote).join(" ");
-  const r = await exec("sh", ["-lc", line], { timeout: 20000 });
+  const r = await exec("python3", [`${appHome()}/bots/bot`, ...args], { timeout: 20000 });
   if (r.code !== 0) {
     throw new Error((r.stderr || r.stdout || "").trim().replace(/^herdr-bot:\s*/, "") || `exit ${r.code}`);
   }
@@ -73,6 +73,7 @@ function avatarOf(bot, size, t, radius = 7) {
 /** The `ribbon` mode of the bots mod; main.js forwards init and render. */
 export class BotRibbon {
   init(cx) {
+    this._cache = {};
     this.bots = [];
     this.bot = null;
     this.persona = { memory: "" };
@@ -88,6 +89,7 @@ export class BotRibbon {
     if (checking()) return;
 
     cx.timer.every(300, (cx) => {
+      if (window()?.visible === false) return;
       const botId = this.shownBot();
       const key = `${botId}|${shared(BOTS_VERSION_KEY) || 0}`;
       if (key === this._key) return;
@@ -95,6 +97,7 @@ export class BotRibbon {
       this.load(botId, cx);
     });
     cx.timer.every(2500, (cx) => {
+      if (window()?.visible === false) return;
       if (!this.bot || this.busy || this._checkingJobs) return;
       this._checkingJobs = true;
       cx.spawn(async (cx) => {
@@ -113,7 +116,10 @@ export class BotRibbon {
         }
       });
     });
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible === false) return;
+      cx.notify();
+    });
   }
 
   shownBot() {
@@ -131,22 +137,32 @@ export class BotRibbon {
     }
     const switched = this.bot?.id !== botId;
     if (switched) {
-      this.bot = null;
-      this.log = [];
-      this.mcp = [];
-      this.skills = [];
-      this.schedule = [];
-      this.persona = { memory: "" };
+      const cached = this._cache?.[botId];
+      if (cached) {
+        if (Array.isArray(cached.bots)) this.bots = cached.bots;
+        this.bot = this.bots.find((b) => b.id === botId) || cached.bot;
+        this.persona = cached.persona || { memory: "" };
+        this.skills = cached.skills || [];
+        this.log = cached.log || [];
+        this.mcp = cached.mcp || [];
+        this.schedule = cached.schedule || [];
+      } else {
+        this.bot = null;
+        this.log = [];
+        this.mcp = [];
+        this.skills = [];
+        this.schedule = [];
+        this.persona = { memory: "" };
+      }
       cx.notify();
     }
     cx.spawn(async (cx) => {
       try {
-        const [detail, bundle] = await Promise.all([
-          botCli(["show", botId, "--json"]),
-          botCli(["bundle", "--json"]),
-        ]);
+        const detail = await botCli(["show", botId, "--json"]);
+        if (!this._cache) this._cache = {};
+        this._cache[botId] = detail;
         if (this.shownBot() !== botId) return;
-        this.bots = bundle.bots || [];
+        if (Array.isArray(detail.bots)) this.bots = detail.bots;
         this.bot = this.bots.find((b) => b.id === botId) || detail.bot;
         this.persona = detail.persona || { memory: "" };
         this.skills = detail.skills || [];

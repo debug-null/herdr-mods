@@ -12,6 +12,7 @@ import {
   exec,
   hc,
   home,
+  layout,
   notify,
   props,
   readTextFile,
@@ -23,6 +24,7 @@ import {
   terminals,
   theme,
   watchFolder,
+  window,
 } from "herdr";
 import {
   AVATAR_ICONS,
@@ -51,9 +53,23 @@ const TABS = [
 
 const shQuote = (v) => `'${String(v ?? "").replace(/'/g, `'\\''`)}'`;
 
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const hit = findNode(child, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 async function botCli(args, stdin = null) {
-  const line = ["python3", `${appHome()}/bots/bot`, ...args].map(shQuote).join(" ");
-  const r = await exec("sh", ["-lc", stdin === null ? line : `printf %s ${shQuote(stdin)} | ${line}`], { timeout: 60000 });
+  let r;
+  if (stdin === null) {
+    r = await exec("python3", [`${appHome()}/bots/bot`, ...args], { timeout: 60000 });
+  } else {
+    const line = ["python3", `${appHome()}/bots/bot`, ...args].map(shQuote).join(" ");
+    r = await exec("sh", ["-c", `printf %s ${shQuote(stdin)} | ${line}`], { timeout: 60000 });
+  }
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || "").trim().replace(/^herdr-bot: /, "") || `exit ${r.code}`);
   const out = String(r.stdout || "").trim();
   return out ? JSON.parse(out) : {};
@@ -81,6 +97,7 @@ export class BotSettings {
     const p = props() ?? {};
     this.isDrawer = p.mode === "drawer";
     this.fixedBotId = p.botId || null;
+    this._cache = {};
     this.bots = [];
     this.bot = null;
     this.persona = { soul: "", memory: "" };
@@ -121,15 +138,13 @@ export class BotSettings {
       this.load(initialBotId, cx);
     }
 
-    cx.timer.every(300, (cx) => {
+    cx.timer.every(120, (cx) => {
+      if (window()?.visible === false) return;
       if (!this.isDrawer) {
         const req = shared("bots.inspector.tab");
         if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
           this._seenTabAt = req.at;
-          if (req.botId) {
-            this._pendingTab = req.tab;
-            setShared("bots.inspector.bot", { botId: req.botId, at: req.at });
-          }
+          if (req.botId) this._pendingTab = req.tab;
           this.tab = req.tab;
           this.editing = false;
           cx.notify();
@@ -158,6 +173,7 @@ export class BotSettings {
       this.load(botId, cx);
     });
     cx.timer.every(2500, (cx) => {
+      if (window()?.visible === false || !this.isPanelVisible()) return;
       if (!this.bot || this.busy || this._checkingJobs) return;
       this._checkingJobs = true;
       cx.spawn(async (cx) => {
@@ -177,7 +193,42 @@ export class BotSettings {
       });
     });
     cx.timer.every(4000, (cx) => this.readLive(cx));
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible === false || !this.isPanelVisible()) return;
+      cx.notify();
+    });
+  }
+
+  isPanelVisible() {
+    if (this.isDrawer) return true;
+    const root = layout();
+    const panel = findNode(root, "panel");
+    const body = findNode(root, "panel-body");
+    return Boolean(panel && !panel.hidden && body?.active === "bot-inspector");
+  }
+
+  applyDetail(detail, botId, { resetEditing = false } = {}) {
+    if (Array.isArray(detail.bots)) this.bots = detail.bots;
+    this.bot = this.bots.find((b) => b.id === botId) || detail.bot;
+    this.persona = detail.persona || { soul: "", memory: "" };
+    this.skills = detail.skills || [];
+    this.log = detail.log || [];
+    this.mcp = detail.mcp || [];
+    this.inherited = detail.mcpInherited || [];
+    this.schedule = detail.schedule || [];
+    if (resetEditing) {
+      this.error = null;
+      this.editing = false;
+      this.soulExpanded = false;
+      this.avatarsExpanded = false;
+      this.soulDirty = false;
+      this.confirmDelete = false;
+      this.live = {};
+      this.needsRestart = false;
+    }
+    if (this.focusedInput !== "name") this.nameInput.set_value(this.bot?.name || "");
+    if (this.focusedInput !== "model") this.modelInput.set_value(this.bot?.model || "");
+    if (!this.soulDirty) this.soulInput.set_value(this.persona.soul || "");
   }
 
   watchBotHome(botId, homeDir, cx) {
@@ -230,6 +281,7 @@ export class BotSettings {
 
   /** The newest line each working side task printed. */
   readLive(cx) {
+    if (window()?.visible === false || !this.isPanelVisible()) return;
     if (!this.bot || this.tab !== "now" || this.reading) return;
     const working = botView(this.bot, { terminals: terminals() }).tasks.filter((k) => k.state === "working");
     if (!working.length) return;
@@ -281,38 +333,35 @@ export class BotSettings {
     const switched = this.bot?.id !== botId;
     const hadBot = Boolean(this.bot);
     if (switched) {
-      this.bot = null;
-      this.error = null;
-      this.editing = false;
-      this.soulExpanded = false;
-      this.avatarsExpanded = false;
-      this.soulDirty = false;
-      this.confirmDelete = false;
+      const cached = this._cache?.[botId];
       if (this._pendingTab) {
         this.tab = this._pendingTab;
         this._pendingTab = null;
       } else if (hadBot && !this.fixedBotId) {
         this.tab = "now";
       }
-      this.live = {};
-      this.needsRestart = false;
+      if (cached) {
+        this.applyDetail(cached, botId, { resetEditing: true });
+      } else {
+        this.bot = null;
+        this.error = null;
+        this.editing = false;
+        this.soulExpanded = false;
+        this.avatarsExpanded = false;
+        this.soulDirty = false;
+        this.confirmDelete = false;
+        this.live = {};
+        this.needsRestart = false;
+      }
       cx.notify();
     }
     cx.spawn(async (cx) => {
       try {
-        const [detail, bundle] = await Promise.all([botCli(["show", botId, "--json"]), botCli(["bundle", "--json"])]);
+        const detail = await botCli(["show", botId, "--json"]);
+        if (!this._cache) this._cache = {};
+        this._cache[botId] = detail;
         if (this.shownBot() !== botId) return;
-        this.bots = bundle.bots || [];
-        this.bot = this.bots.find((b) => b.id === botId) || detail.bot;
-        this.persona = detail.persona || { soul: "", memory: "" };
-        this.skills = detail.skills || [];
-        this.log = detail.log || [];
-        this.mcp = detail.mcp || [];
-        this.inherited = detail.mcpInherited || [];
-        this.schedule = detail.schedule || [];
-        if (this.focusedInput !== "name") this.nameInput.set_value(this.bot.name || "");
-        if (this.focusedInput !== "model") this.modelInput.set_value(this.bot.model || "");
-        if (!this.soulDirty) this.soulInput.set_value(this.persona.soul || "");
+        this.applyDetail(detail, botId, { resetEditing: false });
         if (this.persona.home) this.watchBotHome(botId, this.persona.home, cx);
       } catch (e) {
         this.error = String(e?.message || e);
@@ -1379,6 +1428,26 @@ export class BotSettings {
 
   render() {
     const t = theme();
+    if (!this.isDrawer) {
+      const req = shared("bots.inspector.tab");
+      if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
+        this._seenTabAt = req.at;
+        this.tab = req.tab;
+        this.editing = false;
+      }
+      const curBotId = this.shownBot();
+      if (curBotId && this.bot?.id !== curBotId && this._cache?.[curBotId]) {
+        const cached = this._cache[curBotId];
+        if (Array.isArray(cached.bots)) this.bots = cached.bots;
+        this.bot = this.bots.find((b) => b.id === curBotId) || cached.bot;
+        this.persona = cached.persona || { soul: "", memory: "" };
+        this.skills = cached.skills || [];
+        this.log = cached.log || [];
+        this.mcp = cached.mcp || [];
+        this.inherited = cached.mcpInherited || [];
+        this.schedule = cached.schedule || [];
+      }
+    }
     const closeDrawer = () => {
       const ov = props()?.overlay;
       if (ov) closeOverlay(ov);

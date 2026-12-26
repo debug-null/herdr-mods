@@ -291,9 +291,12 @@ def schedule_add(bot_id: str, text: str, cron: str) -> str:
 
 
 def schedule_list(bot_id: str) -> list[dict[str, Any]]:
+    jobs_path = os.path.join(db.default_app_home(), "sched", "jobs.json")
     try:
-        jobs = [x.get("job") or x for x in json.loads(_sched("ls", "--json") or "[]")]
-    except (ValueError, OSError, subprocess.SubprocessError):
+        with open(jobs_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        jobs = [x.get("job") or x for x in (data.get("jobs") or []) if isinstance(x, dict)]
+    except (ValueError, OSError):
         return []
     prefix = _job_prefix(bot_id)
     return [
