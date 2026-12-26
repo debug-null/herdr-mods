@@ -1,17 +1,20 @@
-// Client-side helpers to join and tunnel `herdr-core connect` with LAN-first + Relay fallback.
+// Client-side helpers to join, speed-probe, and tunnel `herdr-core connect`
+// across physical LAN, Tailscale (100.64.0.0/10), and Alma Relay with auto/manual modes.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getPeer, loadPeers, savePeer } from "./config.mjs";
+import { VALID_PEER_MODES, getPeer, loadPeers, savePeer } from "./config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLI = path.join(__dirname, "herdr-mobile");
 
 const SAFE_SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const DEFAULT_LAN_TIMEOUT_MS = 600;
+const DEFAULT_TS_TIMEOUT_MS = 800;
+const DEFAULT_RELAY_TIMEOUT_MS = 2500;
 
 export function defaultHerdrCoreBin() {
   if (process.env.HERDR_CORE_BIN) return process.env.HERDR_CORE_BIN;
@@ -93,24 +96,27 @@ export function bypassProxyForHost(hostname) {
 }
 
 // Pure node:http probe — never routes through HTTP_PROXY/HTTPS_PROXY.
-export function probeLanDirect(lanUrl, expectedNodeId = "", timeoutMs = DEFAULT_LAN_TIMEOUT_MS) {
-  if (!lanUrl) return Promise.resolve(false);
+export function probeDirectEndpoint(url, expectedNodeId = "", timeoutMs = DEFAULT_LAN_TIMEOUT_MS) {
+  if (!url) return Promise.resolve({ ok: false, rttMs: null, error: "未配置" });
   let parsed;
   try {
-    parsed = new URL(lanUrl);
+    parsed = new URL(url);
   } catch {
-    return Promise.resolve(false);
+    return Promise.resolve({ ok: false, rttMs: null, error: "地址无效" });
   }
-  if (parsed.protocol !== "http:") return Promise.resolve(false);
+  if (parsed.protocol !== "http:") {
+    return Promise.resolve({ ok: false, rttMs: null, error: "非 HTTP 直连地址" });
+  }
 
   const healthUrl = new URL(`${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}/healthz`);
+  const t0 = Date.now();
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (ok) => {
+    const finish = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(ok);
+      resolve(result);
     };
 
     const req = http.get(
@@ -124,29 +130,106 @@ export function probeLanDirect(lanUrl, expectedNodeId = "", timeoutMs = DEFAULT_
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
-          if (res.statusCode !== 200) return finish(false);
+          const rttMs = Date.now() - t0;
+          if (res.statusCode !== 200) return finish({ ok: false, rttMs, error: `HTTP ${res.statusCode}` });
           try {
             const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            if (!data || data.ok !== true || data.service !== "herdr-mobile") return finish(false);
-            if (expectedNodeId && data.nodeId && data.nodeId !== expectedNodeId) return finish(false);
-            if (expectedNodeId && !data.nodeId) return finish(false);
-            finish(true);
+            if (!data || data.ok !== true || data.service !== "herdr-mobile") {
+              return finish({ ok: false, rttMs, error: "非 herdr-mobile 服务" });
+            }
+            if (expectedNodeId && data.nodeId !== expectedNodeId) {
+              return finish({ ok: false, rttMs, error: "主机指纹不匹配" });
+            }
+            finish({ ok: true, rttMs, error: "" });
           } catch {
-            finish(false);
+            finish({ ok: false, rttMs, error: "响应无效" });
           }
         });
-        res.on("error", () => finish(false));
+        res.on("error", (err) => finish({ ok: false, rttMs: Date.now() - t0, error: err?.code || err?.message || "读取失败" }));
       },
     );
 
     const timer = setTimeout(() => {
       req.destroy();
-      finish(false);
+      finish({ ok: false, rttMs: Date.now() - t0, error: "超时" });
     }, Math.max(50, timeoutMs));
     timer.unref?.();
 
-    req.on("error", () => finish(false));
+    req.on("error", (err) => finish({ ok: false, rttMs: Date.now() - t0, error: err?.code || err?.message || "不可达" }));
   });
+}
+
+export async function probeLanDirect(lanUrl, expectedNodeId = "", timeoutMs = DEFAULT_LAN_TIMEOUT_MS) {
+  const res = await probeDirectEndpoint(lanUrl, expectedNodeId, timeoutMs);
+  return res.ok;
+}
+
+export async function probeRelayEndpoint(relayUrl, expectedNodeId = "", timeoutMs = DEFAULT_RELAY_TIMEOUT_MS) {
+  if (!relayUrl) return { ok: false, rttMs: null, error: "未配置" };
+  const clean = String(relayUrl).trim().replace(/\/+$/, "");
+  const t0 = Date.now();
+  try {
+    const res = await fetch(`${clean}/healthz`, { signal: AbortSignal.timeout(timeoutMs) });
+    const rttMs = Date.now() - t0;
+    if (!res.ok) return { ok: false, rttMs, error: `HTTP ${res.status}` };
+    const data = await res.json().catch(() => null);
+    if (!data || data.ok !== true) return { ok: false, rttMs, error: "响应无效" };
+    if (expectedNodeId && data.nodeId && data.nodeId !== expectedNodeId) {
+      return { ok: false, rttMs, error: "主机指纹不匹配" };
+    }
+    return { ok: true, rttMs, error: "" };
+  } catch (err) {
+    return { ok: false, rttMs: Date.now() - t0, error: err?.cause?.code || err?.name || err?.message || "不可达" };
+  }
+}
+
+export async function probePeerEndpoints(
+  peer,
+  {
+    lanTimeoutMs = DEFAULT_LAN_TIMEOUT_MS,
+    tailscaleTimeoutMs = DEFAULT_TS_TIMEOUT_MS,
+    relayTimeoutMs = DEFAULT_RELAY_TIMEOUT_MS,
+  } = {},
+) {
+  const expected = peer?.nodeId || "";
+  const relayUrl = peer?.relayUrl || (peer?.baseUrl && peer.baseUrl.includes("/c/") ? peer.baseUrl : "");
+  const tasks = [];
+  if (peer?.lanUrl) {
+    tasks.push(
+      probeDirectEndpoint(peer.lanUrl, expected, lanTimeoutMs).then((r) => ({
+        transport: "lan",
+        url: peer.lanUrl,
+        ...r,
+      })),
+    );
+  }
+  if (peer?.tailscaleUrl) {
+    tasks.push(
+      probeDirectEndpoint(peer.tailscaleUrl, expected, tailscaleTimeoutMs).then((r) => ({
+        transport: "tailscale",
+        url: peer.tailscaleUrl,
+        ...r,
+      })),
+    );
+  }
+  if (relayUrl) {
+    tasks.push(
+      probeRelayEndpoint(relayUrl, expected, relayTimeoutMs).then((r) => ({
+        transport: "relay",
+        url: relayUrl,
+        ...r,
+      })),
+    );
+  }
+
+  const results = await Promise.all(tasks);
+  const reachableDirect = results
+    .filter((r) => r.ok && (r.transport === "lan" || r.transport === "tailscale"))
+    .sort((a, b) => (a.rttMs ?? Infinity) - (b.rttMs ?? Infinity));
+  const reachableRelay = results.find((r) => r.ok && r.transport === "relay");
+
+  const recommended = reachableDirect[0]?.transport || reachableRelay?.transport || "";
+  return { results, recommended };
 }
 
 export async function runJoin({
@@ -184,7 +267,9 @@ export async function runJoin({
     baseUrl: relayUrl || parsed.baseUrl,
     relayUrl,
     lanUrl,
+    tailscaleUrl: data.tailscaleUrl || "",
     nodeId: data.nodeId || "",
+    mode: "auto",
     token: data.deviceToken,
     deviceId: data.deviceId,
     hostName: data.hostName || alias,
@@ -221,20 +306,27 @@ export async function runJoin({
 }
 
 export function listSavedPeers(peersPath) {
-  return loadPeers(peersPath).peers.map(({ name, baseUrl, relayUrl, lanUrl, nodeId, hostName, addedAt, deviceId }) => ({
-    name,
-    baseUrl,
-    relayUrl: relayUrl || "",
-    lanUrl: lanUrl || "",
-    nodeId: nodeId || "",
-    hostName,
-    deviceId,
-    addedAt,
+  return loadPeers(peersPath).peers.map((p) => ({
+    name: p.name,
+    baseUrl: p.baseUrl,
+    relayUrl: p.relayUrl || "",
+    lanUrl: p.lanUrl || "",
+    tailscaleUrl: p.tailscaleUrl || "",
+    nodeId: p.nodeId || "",
+    mode: VALID_PEER_MODES.includes(p.mode) ? p.mode : "auto",
+    lastTransport: p.lastTransport || "",
+    lastRttMs: Number.isFinite(p.lastRttMs) ? p.lastRttMs : null,
+    lastConnectedAt: p.lastConnectedAt || 0,
+    lastProbe: p.lastProbe || null,
+    hostName: p.hostName,
+    deviceId: p.deviceId,
+    addedAt: p.addedAt,
   }));
 }
 
-function connectCandidate({ candidateUrl, peer, session, stdin, stdout, stderr, onPeerUpdate, bufferedStdin, isStdinEnded }) {
-  const wsUrl = coreWsUrl(candidateUrl);
+function connectCandidate({ candidate, peer, session, stdin, stdout, stderr, onPeerUpdate, bufferedStdin, isStdinEnded }) {
+  const wsUrl = coreWsUrl(candidate.url);
+  const t0 = Date.now();
   return new Promise((resolve, reject) => {
     let settled = false;
     let ready = false;
@@ -311,7 +403,8 @@ function connectCandidate({ candidateUrl, peer, session, stdin, stdout, stderr, 
         if (msg.type === "ready") {
           clearTimeout(authTimer);
           ready = true;
-          onPeerUpdate(msg);
+          const rttMs = Number.isFinite(candidate.rttMs) ? candidate.rttMs : Date.now() - t0;
+          onPeerUpdate(msg, candidate.transport, rttMs);
           while (bufferedStdin.length > 0 && ws.readyState === WebSocket.OPEN) {
             ws.send(bufferedStdin.shift());
           }
@@ -323,7 +416,6 @@ function connectCandidate({ candidateUrl, peer, session, stdin, stdout, stderr, 
         } else if (msg.type === "error") {
           clearTimeout(authTimer);
           const err = new Error(msg.message || "拒绝连接");
-          // Auth/policy errors must not mask themselves by retrying another URL blindly.
           err.noFallback = true;
           stderr.write(`herdr-mobile tunnel: ${err.message}\n`);
           finish(1, err);
@@ -367,6 +459,7 @@ export async function runTunnel({
   remoteCmd = "",
   peersPath,
   lanTimeoutMs = DEFAULT_LAN_TIMEOUT_MS,
+  tailscaleTimeoutMs = DEFAULT_TS_TIMEOUT_MS,
   stdin = process.stdin,
   stdout = process.stdout,
   stderr = process.stderr,
@@ -377,30 +470,77 @@ export async function runTunnel({
   }
 
   const session = extractSessionArg(remoteCmd);
+  const mode = VALID_PEER_MODES.includes(peer.mode) ? peer.mode : "auto";
+  const relayTarget = peer.relayUrl || (peer.baseUrl && peer.baseUrl.includes("/c/") ? peer.baseUrl : peer.baseUrl);
   const candidates = [];
   const seen = new Set();
-  const pushUnique = (u) => {
-    const clean = String(u || "").trim().replace(/\/+$/, "");
+
+  const pushUnique = (transport, url, rttMs = null) => {
+    const clean = String(url || "").trim().replace(/\/+$/, "");
     if (!clean || seen.has(clean)) return;
     seen.add(clean);
-    candidates.push(clean);
+    candidates.push({ transport, url: clean, rttMs });
   };
 
-  if (peer.lanUrl) {
-    const lanOk = await probeLanDirect(peer.lanUrl, peer.nodeId || "", lanTimeoutMs);
-    if (lanOk) {
-      try {
-        bypassProxyForHost(new URL(peer.lanUrl).hostname);
-      } catch {
-        // Ignore invalid URL parse.
-      }
-      pushUnique(peer.lanUrl);
+  if (mode === "lan") {
+    if (!peer.lanUrl) throw new Error(`"${peerName}" 尚未记录局域网地址，请先切换为「自动」或「中继」连接一次`);
+    try {
+      bypassProxyForHost(new URL(peer.lanUrl).hostname);
+    } catch {
+      // Ignore parse error.
     }
+    pushUnique("lan", peer.lanUrl);
+  } else if (mode === "tailscale") {
+    if (!peer.tailscaleUrl) {
+      throw new Error(`"${peerName}" 尚未记录 Tailscale 地址，请确认对端已启用 Tailscale 并先走「自动」连一次`);
+    }
+    try {
+      bypassProxyForHost(new URL(peer.tailscaleUrl).hostname);
+    } catch {
+      // Ignore parse error.
+    }
+    pushUnique("tailscale", peer.tailscaleUrl);
+  } else if (mode === "relay") {
+    if (!relayTarget) throw new Error(`"${peerName}" 缺少中继地址`);
+    pushUnique("relay", relayTarget);
+  } else {
+    // Auto mode: probe LAN and Tailscale in parallel, pick fastest reachable direct route, fallback to Relay.
+    const directTasks = [];
+    if (peer.lanUrl) {
+      directTasks.push(
+        probeDirectEndpoint(peer.lanUrl, peer.nodeId || "", lanTimeoutMs).then((r) => ({
+          transport: "lan",
+          url: peer.lanUrl,
+          ...r,
+        })),
+      );
+    }
+    if (peer.tailscaleUrl) {
+      directTasks.push(
+        probeDirectEndpoint(peer.tailscaleUrl, peer.nodeId || "", tailscaleTimeoutMs).then((r) => ({
+          transport: "tailscale",
+          url: peer.tailscaleUrl,
+          ...r,
+        })),
+      );
+    }
+
+    const directResults = await Promise.all(directTasks);
+    const reachable = directResults
+      .filter((r) => r.ok)
+      .sort((a, b) => (a.rttMs ?? Infinity) - (b.rttMs ?? Infinity));
+
+    for (const hit of reachable) {
+      try {
+        bypassProxyForHost(new URL(hit.url).hostname);
+      } catch {
+        // Ignore parse error.
+      }
+      pushUnique(hit.transport, hit.url, hit.rttMs);
+    }
+    pushUnique("relay", relayTarget);
+    if (candidates.length === 0 && peer.lanUrl) pushUnique("lan", peer.lanUrl);
   }
-  pushUnique(peer.relayUrl);
-  pushUnique(peer.baseUrl);
-  // If no relayUrl exists and LAN probe only timed out transiently, still try baseUrl/lanUrl.
-  if (candidates.length === 0) pushUnique(peer.lanUrl);
 
   const bufferedStdin = [];
   const isStdinEnded = { value: false };
@@ -411,42 +551,42 @@ export async function runTunnel({
   stdin.on("data", onEarlyData);
   stdin.on("end", onEarlyEnd);
 
-  const onPeerUpdate = (msg) => {
+  const onPeerUpdate = (msg, transport, rttMs) => {
     const nextLan = typeof msg.lanUrl === "string" ? msg.lanUrl.trim().replace(/\/+$/, "") : peer.lanUrl || "";
+    const nextTs =
+      typeof msg.tailscaleUrl === "string" ? msg.tailscaleUrl.trim().replace(/\/+$/, "") : peer.tailscaleUrl || "";
     const nextRelay =
       typeof msg.relayBaseUrl === "string" && msg.relayBaseUrl
         ? msg.relayBaseUrl.trim().replace(/\/+$/, "")
         : peer.relayUrl || "";
     const nextNodeId = typeof msg.nodeId === "string" && msg.nodeId ? msg.nodeId : peer.nodeId || "";
     const nextHost = typeof msg.hostName === "string" && msg.hostName ? msg.hostName : peer.hostName;
-    if (
-      nextLan !== (peer.lanUrl || "") ||
-      nextRelay !== (peer.relayUrl || "") ||
-      nextNodeId !== (peer.nodeId || "") ||
-      nextHost !== peer.hostName
-    ) {
-      peer.lanUrl = nextLan;
-      peer.relayUrl = nextRelay;
-      peer.nodeId = nextNodeId;
-      peer.hostName = nextHost;
-      if (nextRelay) peer.baseUrl = nextRelay;
-      try {
-        savePeer(peer, peersPath);
-      } catch {
-        // Never fail a live tunnel if peers.json cannot be refreshed.
-      }
+
+    peer.lanUrl = nextLan;
+    peer.tailscaleUrl = nextTs;
+    peer.relayUrl = nextRelay;
+    peer.nodeId = nextNodeId;
+    peer.hostName = nextHost;
+    peer.lastTransport = transport;
+    peer.lastRttMs = rttMs;
+    peer.lastConnectedAt = Date.now();
+    if (nextRelay) peer.baseUrl = nextRelay;
+
+    try {
+      savePeer(peer, peersPath);
+    } catch {
+      // Never fail a live tunnel if peers.json cannot be refreshed.
     }
   };
 
   let lastErr = null;
   for (let i = 0; i < candidates.length; i++) {
-    const candidateUrl = candidates[i];
-    // Detach early capture right before connectCandidate attaches its own listeners.
+    const candidate = candidates[i];
     stdin.off("data", onEarlyData);
     stdin.off("end", onEarlyEnd);
     try {
       return await connectCandidate({
-        candidateUrl,
+        candidate,
         peer,
         session,
         stdin,
@@ -461,7 +601,6 @@ export async function runTunnel({
       if (err?.noFallback || err?.fatal || i === candidates.length - 1) {
         throw err;
       }
-      // Re-attach early capture while moving to the next candidate (Relay fallback).
       stdin.on("data", onEarlyData);
       stdin.on("end", onEarlyEnd);
     }

@@ -9,8 +9,8 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { BIN, decodeBinaryFrame, encodeBinaryFrame } from "../mobile/relay_client.mjs";
 import { createMobileServer } from "../mobile/server.mjs";
-import { coreWsUrl, extractSessionArg, parsePairUrl, probeLanDirect, runJoin, runTunnel, sanitizeAlias } from "../mobile/tunnel.mjs";
-import { getPeer, savePeer } from "../mobile/config.mjs";
+import { coreWsUrl, extractSessionArg, parsePairUrl, probeLanDirect, probePeerEndpoints, runJoin, runTunnel, sanitizeAlias } from "../mobile/tunnel.mjs";
+import { getPeer, isTailscaleIp, savePeer } from "../mobile/config.mjs";
 import { attachWebSocketServer } from "../mobile/ws_server.mjs";
 
 const sha256Hex = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -149,6 +149,12 @@ test("tunnel URL and session parsing helpers", () => {
   assert.equal(extractSessionArg("HC_SESSION=my-test.1 exec herdr-core connect"), "my-test.1");
   assert.equal(extractSessionArg("exec herdr-core connect --session dev_2"), "dev_2");
   assert.equal(sanitizeAlias("My MacBook Pro!"), "my-macbook-pro");
+  assert.equal(isTailscaleIp("100.64.0.1"), true);
+  assert.equal(isTailscaleIp("100.124.226.6"), true);
+  assert.equal(isTailscaleIp("100.127.255.254"), true);
+  assert.equal(isTailscaleIp("100.63.255.254"), false);
+  assert.equal(isTailscaleIp("100.128.0.1"), false);
+  assert.equal(isTailscaleIp("192.168.1.5"), false);
 });
 
 test("/ws/core enforces machine role, pipes lossless binary over relay, and cuts off on disable", async () => {
@@ -398,6 +404,74 @@ test("runTunnel prefers direct LAN when reachable and falls back to Relay otherw
     assert.equal(relay.getCoreWsCount(), 1);
     const refreshed = getPeer("lan-peer", peersPath);
     assert.equal(refreshed.nodeId, health.nodeId, "ready frame should auto-refresh nodeId in peers.json");
+
+    // 4. Tailscale direct chosen in auto mode when LAN is unreachable (0 additional relay calls)
+    const relayBeforeTs = relay.getCoreWsCount();
+    savePeer({ ...peer, mode: "auto", lanUrl: staleLan, tailscaleUrl: localBase }, peersPath);
+    const probeRes = await probePeerEndpoints(getPeer("lan-peer", peersPath), { lanTimeoutMs: 250, tailscaleTimeoutMs: 400 });
+    assert.equal(probeRes.recommended, "tailscale");
+    assert.equal(probeRes.results.find((r) => r.transport === "tailscale")?.ok, true);
+    assert.equal(probeRes.results.find((r) => r.transport === "lan")?.ok, false);
+
+    const stdin3 = new PassThrough();
+    const stdout3 = new PassThrough();
+    const out3 = [];
+    stdout3.on("data", (c) => out3.push(c));
+    const t3 = runTunnel({
+      peerName: "lan-peer",
+      peersPath,
+      lanTimeoutMs: 250,
+      tailscaleTimeoutMs: 400,
+      stdin: stdin3,
+      stdout: stdout3,
+      stderr: new PassThrough(),
+    });
+    stdin3.write(Buffer.from("TAILSCALE_DIRECT"));
+    stdin3.end();
+    assert.equal(await t3, 0);
+    assert.equal(Buffer.concat(out3).toString("utf8"), "TAILSCALE_DIRECT");
+    assert.equal(relay.getCoreWsCount(), relayBeforeTs, "Tailscale hit must bypass Relay");
+    assert.equal(getPeer("lan-peer", peersPath).lastTransport, "tailscale");
+
+    // 5. Manual mode: relay forces relay even when direct is reachable; lan fails loudly when down
+    savePeer({ ...peer, mode: "relay", lanUrl: localBase, tailscaleUrl: localBase }, peersPath);
+    const stdin4 = new PassThrough();
+    const stdout4 = new PassThrough();
+    const out4 = [];
+    stdout4.on("data", (c) => out4.push(c));
+    const t4 = runTunnel({
+      peerName: "lan-peer",
+      peersPath,
+      stdin: stdin4,
+      stdout: stdout4,
+      stderr: new PassThrough(),
+    });
+    stdin4.write(Buffer.from("FORCED_RELAY"));
+    stdin4.end();
+    assert.equal(await t4, 0);
+    assert.equal(Buffer.concat(out4).toString("utf8"), "FORCED_RELAY");
+    assert.equal(relay.getCoreWsCount(), relayBeforeTs + 1);
+    assert.equal(getPeer("lan-peer", peersPath).lastTransport, "relay");
+
+    savePeer({ ...peer, mode: "lan", lanUrl: staleLan }, peersPath);
+    await assert.rejects(
+      () =>
+        runTunnel({
+          peerName: "lan-peer",
+          peersPath,
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+        }),
+    );
+
+    // 6. Admin peer mode & probe endpoints reject relay callers with 403
+    const modeThroughRelay = await fetch(`${peer.relayUrl}/api/admin/peers/lan-peer/mode`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "auto" }),
+    });
+    assert.equal(modeThroughRelay.status, 403);
   } finally {
     await srv.stop();
     await relay.close();

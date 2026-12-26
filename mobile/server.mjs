@@ -6,11 +6,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   PROTOCOL_VERSION,
+  VALID_PEER_MODES,
   addDevice,
   createInviteStore,
   deriveRoutingToken,
   findDeviceByToken,
   getLanIp,
+  getPeer,
+  getTailscaleIp,
   loadConfig,
   normalizeRelayUrl,
   publicDevices,
@@ -19,10 +22,12 @@ import {
   rotateConnectCode,
   saveConfig,
   sha256Hex,
+  updatePeer,
 } from "./config.mjs";
 import { HerdrAdapter } from "./herdr_adapter.mjs";
 import { encodeQr, qrToRuns } from "./qr.mjs";
 import { AlmaRelayClient } from "./relay_client.mjs";
+import { listSavedPeers, probePeerEndpoints } from "./tunnel.mjs";
 import { attachWebSocketServer } from "./ws_server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -147,6 +152,10 @@ export function createMobileServer(opts = {}) {
     const ip = getLanIp();
     return cfg.lanEnabled && ip ? `http://${ip}:${activePort}` : "";
   };
+  const currentTailscaleUrl = () => {
+    const ip = getTailscaleIp();
+    return cfg.lanEnabled && ip ? `http://${ip}:${activePort}` : "";
+  };
   const currentRelayBaseUrl = () => (cfg.relayUrl ? `${cfg.relayUrl}/c/${routingToken()}` : "");
 
   const relayClient = new AlmaRelayClient({
@@ -222,9 +231,11 @@ export function createMobileServer(opts = {}) {
 
   function buildAdminStatus() {
     const lanIp = getLanIp();
+    const tailscaleIp = getTailscaleIp();
     const relayState = relayClient.getState();
     const publicUrl = cfg.relayUrl ? `${cfg.relayUrl}/c/${routingToken()}/` : "";
     const lanUrl = cfg.lanEnabled && lanIp ? `http://${lanIp}:${activePort}` : "";
+    const tailscaleUrl = cfg.lanEnabled && tailscaleIp ? `http://${tailscaleIp}:${activePort}` : "";
     return {
       ok: true,
       service: "herdr-mobile",
@@ -235,13 +246,16 @@ export function createMobileServer(opts = {}) {
       allowMachine: Boolean(cfg.allowMachine),
       activeCoreTunnels: coreSockets.size,
       lanIp,
+      tailscaleIp,
       localUrl: `http://127.0.0.1:${activePort}`,
       lanUrl,
+      tailscaleUrl,
       publicUrl,
       relayUrl: cfg.relayUrl,
       hasRelayKey: Boolean(cfg.relayKey),
       relay: relayState,
       devices: publicDevices(cfg),
+      peers: listSavedPeers(opts.peersPath),
       activeInvite: formatInvite(ensureInvite()),
       activeMachineInvite: cfg.allowMachine ? formatMachineInvite(ensureMachineInvite()) : null,
     };
@@ -445,6 +459,7 @@ export function createMobileServer(opts = {}) {
             hostName: os.hostname(),
             nodeId: currentNodeId(),
             lanUrl: currentLanUrl(),
+            tailscaleUrl: currentTailscaleUrl(),
             relayBaseUrl: currentRelayBaseUrl(),
           }),
         );
@@ -565,6 +580,7 @@ export function createMobileServer(opts = {}) {
           hostName: os.hostname(),
           nodeId: currentNodeId(),
           lanUrl: currentLanUrl(),
+          tailscaleUrl: currentTailscaleUrl(),
         });
         try {
           const snap = await adapter.getSnapshot();
@@ -704,6 +720,38 @@ export function createMobileServer(opts = {}) {
       }
       closeDeviceSockets(id, 4403, "Device revoked");
       sendJson(writer, 200, buildAdminStatus());
+      return;
+    }
+
+    const peerModeMatch = pathname.match(/^\/api\/admin\/peers\/([^/]+)\/mode$/);
+    if (method === "POST" && peerModeMatch) {
+      const name = decodeURIComponent(peerModeMatch[1]);
+      const body = parseJsonBody(req.body);
+      const mode = String(body.mode || "").trim();
+      if (!VALID_PEER_MODES.includes(mode)) {
+        sendJson(writer, 400, { error: `无效模式，可选: ${VALID_PEER_MODES.join(" / ")}` });
+        return;
+      }
+      const updated = updatePeer(name, { mode }, opts.peersPath);
+      if (!updated) {
+        sendJson(writer, 404, { error: `未找到远程电脑 "${name}"` });
+        return;
+      }
+      sendJson(writer, 200, buildAdminStatus());
+      return;
+    }
+
+    const peerProbeMatch = pathname.match(/^\/api\/admin\/peers\/([^/]+)\/probe$/);
+    if (method === "POST" && peerProbeMatch) {
+      const name = decodeURIComponent(peerProbeMatch[1]);
+      const peer = getPeer(name, opts.peersPath);
+      if (!peer) {
+        sendJson(writer, 404, { error: `未找到远程电脑 "${name}"` });
+        return;
+      }
+      const { results, recommended } = await probePeerEndpoints(peer);
+      updatePeer(name, { lastProbe: { at: Date.now(), results, recommended } }, opts.peersPath);
+      sendJson(writer, 200, { ok: true, name, results, recommended, status: buildAdminStatus() });
       return;
     }
 
@@ -883,6 +931,7 @@ export function createMobileServer(opts = {}) {
           hostName: os.hostname(),
           nodeId: currentNodeId(),
           lanUrl: currentLanUrl(),
+          tailscaleUrl: currentTailscaleUrl(),
           relayBaseUrl: currentRelayBaseUrl(),
         });
         return;

@@ -67,6 +67,7 @@ export default class MobileRelay extends View {
     this.status = null;
     this.loading = true;
     this.busy = false;
+    this.probingPeer = "";
     this.error = "";
     this.notice = "";
     this.pairMode = "relay"; // relay | lan
@@ -190,6 +191,30 @@ export default class MobileRelay extends View {
         notify({ title: "操作失败", body: msg, level: "error" });
       } finally {
         this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  probePeer(cx, name) {
+    if (!name || this.probingPeer) return;
+    this.probingPeer = name;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await fetch(`${ADMIN_BASE}/api/admin/peers/${encodeURIComponent(name)}/probe`, {
+          method: "POST",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.status) this.applyStatus(data.status);
+        const recMap = { lan: "局域网", tailscale: "Tailscale", relay: "公网中继" };
+        const best = recMap[data.recommended] || "无可用通路";
+        notify({ title: `${name} 测速完成`, body: `推荐通道：${best}`, level: "info" });
+      } catch (e) {
+        notify({ title: "测速失败", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.probingPeer = "";
         cx.notify();
       }
     });
@@ -470,7 +495,8 @@ export default class MobileRelay extends View {
       .flex_1()
       .min_w(280)
       .gap(12)
-      .children([
+      .children(
+        kids([
         card([
           div().text_size(13).font_semibold().text_color(t.foreground).child("Alma Relay 中继配置"),
           inputField("url", "Relay 地址", this.relayUrlInput),
@@ -529,8 +555,124 @@ export default class MobileRelay extends View {
           div()
             .text_size(10.5)
             .text_color(t.dim)
-            .child("免费部署指南：mobile/relay-deploy/README.md（支持 Cloudflare Workers 免费版与 Docker + Caddy）"),
+            .child(
+              [
+                s?.lanIp ? `局域网：${s.lanIp}` : "",
+                s?.tailscaleIp ? `Tailscale：${s.tailscaleIp}` : "",
+                !s?.lanIp && !s?.tailscaleIp ? "免费部署指南：mobile/relay-deploy/README.md" : "",
+              ]
+                .filter(Boolean)
+                .join("  ·  "),
+            ),
         ]),
+        (s?.peers || []).length > 0
+          ? card([
+              div().text_size(13).font_semibold().text_color(t.foreground).child(`已连远程电脑 · ${s.peers.length}`),
+              div()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child("自动模式会并发测速物理局域网与 Tailscale（省流量），不可达时回退公网中继。"),
+              v_flex()
+                .gap(8)
+                .children(
+                  (s.peers || []).map((peer) => {
+                    const labelMap = { lan: "局域网", tailscale: "Tailscale", relay: "公网中继" };
+                    const curMode = peer.mode || "auto";
+                    const routeText = peer.lastTransport
+                      ? `${labelMap[peer.lastTransport] || peer.lastTransport}${Number.isFinite(peer.lastRttMs) ? ` · ${peer.lastRttMs}ms` : ""}`
+                      : "待连接";
+                    const probeRows = peer.lastProbe?.results || [];
+                    const rec = peer.lastProbe?.recommended || "";
+                    const isProbing = this.probingPeer === peer.name;
+                    return v_flex()
+                      .w_full()
+                      .p(10)
+                      .gap(8)
+                      .rounded(8)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .children(
+                        kids([
+                          h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8)
+                            .children([
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .children([
+                                  div().text_size(12).font_semibold().text_color(t.foreground).child(peer.name),
+                                  div()
+                                    .px(6)
+                                    .h(18)
+                                    .rounded(4)
+                                    .flex()
+                                    .items_center()
+                                    .bg(
+                                      peer.lastTransport === "lan" || peer.lastTransport === "tailscale"
+                                        ? withAlpha(t.done, "1C")
+                                        : t.raised,
+                                    )
+                                    .text_size(9.5)
+                                    .font_medium()
+                                    .text_color(
+                                      peer.lastTransport === "lan" || peer.lastTransport === "tailscale"
+                                        ? t.done
+                                        : t.muted,
+                                    )
+                                    .child(routeText),
+                                ]),
+                              btn(
+                                `probe-${peer.name}`,
+                                isProbing ? "测速中…" : "测速检测",
+                                false,
+                                () => this.probePeer(cx, peer.name),
+                                isProbing,
+                              ),
+                            ]),
+                          h_flex()
+                            .gap(6)
+                            .flex_wrap()
+                            .children([
+                              tabChip(`pm-${peer.name}-auto`, "自动测速", curMode === "auto", false, () =>
+                                this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "auto" }, `${peer.name} 已切为自动测速`),
+                              ),
+                              tabChip(`pm-${peer.name}-lan`, "局域网", curMode === "lan", !peer.lanUrl, () =>
+                                this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "lan" }, `${peer.name} 已切为局域网直连`),
+                              ),
+                              tabChip(`pm-${peer.name}-ts`, "Tailscale", curMode === "tailscale", !peer.tailscaleUrl, () =>
+                                this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "tailscale" }, `${peer.name} 已切为 Tailscale`),
+                              ),
+                              tabChip(`pm-${peer.name}-relay`, "公网中继", curMode === "relay", !(peer.relayUrl || peer.baseUrl), () =>
+                                this.postAdmin(cx, `/api/admin/peers/${encodeURIComponent(peer.name)}/mode`, { mode: "relay" }, `${peer.name} 已切为公网中继`),
+                              ),
+                            ]),
+                          probeRows.length > 0
+                            ? h_flex()
+                                .gap(10)
+                                .flex_wrap()
+                                .children(
+                                  probeRows.map((row) =>
+                                    div()
+                                      .text_size(10)
+                                      .text_color(row.ok ? (row.transport === rec ? t.done : t.muted) : t.dim)
+                                      .child(
+                                        `${labelMap[row.transport] || row.transport}: ${
+                                          row.ok ? `${row.rttMs}ms${row.transport === rec ? " ★" : ""}` : "不可达"
+                                        }`,
+                                      ),
+                                  ),
+                                )
+                            : null,
+                        ]),
+                      );
+                  }),
+                ),
+            ])
+          : null,
         card([
           h_flex()
             .w_full()
@@ -671,7 +813,8 @@ export default class MobileRelay extends View {
                 )
             : div().text_size(11).text_color(t.dim).child("暂无已配对手机。扫描左侧二维码即可一键绑定。"),
         ]),
-      ]);
+        ]),
+      );
 
     return v_flex()
       .size_full()

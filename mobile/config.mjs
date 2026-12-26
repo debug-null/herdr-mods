@@ -285,13 +285,53 @@ export function removePeer(name, peersPath) {
   return true;
 }
 
+export const VALID_PEER_MODES = ["auto", "lan", "tailscale", "relay"];
+
+export function updatePeer(name, patch, peersPath) {
+  const target = resolvePeersPath(peersPath);
+  const store = loadPeers(target);
+  const idx = store.peers.findIndex((p) => p.name === name);
+  if (idx === -1) return null;
+  const next = { ...store.peers[idx], ...patch };
+  store.peers[idx] = next;
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  try {
+    fs.chmodSync(target, 0o600);
+  } catch {
+    // Ignore on filesystems that don't support chmod.
+  }
+  return next;
+}
+
+export function isTailscaleIp(ip) {
+  const parts = String(ip || "").split(".");
+  if (parts.length !== 4) return false;
+  const a = Number(parts[0]);
+  const b = Number(parts[1]);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+export function getTailscaleIp() {
+  const ifaces = os.networkInterfaces();
+  for (const list of Object.values(ifaces)) {
+    for (const info of list || []) {
+      if (info.family !== "IPv4" || info.internal) continue;
+      if (isTailscaleIp(info.address)) return info.address;
+    }
+  }
+  return "";
+}
+
 export function getLanIp() {
   const ifaces = os.networkInterfaces();
   const candidates = [];
   for (const [name, list] of Object.entries(ifaces)) {
     for (const info of list || []) {
       if (info.family !== "IPv4" || info.internal) continue;
-      if (info.address.startsWith("169.254.")) continue;
+      if (info.address.startsWith("169.254.") || isTailscaleIp(info.address)) continue;
       candidates.push({ name, address: info.address });
     }
   }

@@ -6,16 +6,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_PORT,
+  VALID_PEER_MODES,
   defaultAppHome,
   deriveRoutingToken,
+  getPeer,
   loadConfig,
   normalizeRelayUrl,
   resolveConfigPath,
   rotateConnectCode,
   saveConfig,
+  updatePeer,
 } from "./config.mjs";
 import { createMobileServer } from "./server.mjs";
-import { listSavedPeers, runJoin, runTunnel } from "./tunnel.mjs";
+import { listSavedPeers, probePeerEndpoints, runJoin, runTunnel } from "./tunnel.mjs";
 
 if (typeof globalThis.WebSocket !== "function") {
   console.error(
@@ -308,6 +311,48 @@ function cmdPeers() {
   console.log(JSON.stringify({ peers: listSavedPeers() }, null, 2));
 }
 
+async function cmdPeer(args) {
+  const action = args[0];
+  const cfg = loadConfig(resolveConfigPath());
+  if (action === "mode") {
+    const name = args[1];
+    const mode = args[2];
+    if (!name || !VALID_PEER_MODES.includes(mode)) {
+      throw new Error(`用法: herdr-mobile peer mode <主机名> <${VALID_PEER_MODES.join("|")}>`);
+    }
+    try {
+      const res = await fetchJson(apiUrl(`/api/admin/peers/${encodeURIComponent(name)}/mode`, cfg.port), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      console.log(JSON.stringify({ ok: true, name, mode, peers: res.peers }, null, 2));
+    } catch {
+      const updated = updatePeer(name, { mode });
+      if (!updated) throw new Error(`未找到远程电脑 "${name}"`);
+      console.log(JSON.stringify({ ok: true, name, mode, offline: true }, null, 2));
+    }
+    return;
+  }
+
+  if (action === "probe") {
+    const targetName = args[1];
+    const allPeers = targetName ? [getPeer(targetName)].filter(Boolean) : listSavedPeers();
+    if (allPeers.length === 0) throw new Error(targetName ? `未找到远程电脑 "${targetName}"` : "暂无已绑定远程电脑");
+    const out = [];
+    for (const p of allPeers) {
+      const full = getPeer(p.name) || p;
+      const probed = await probePeerEndpoints(full);
+      updatePeer(p.name, { lastProbe: { at: Date.now(), ...probed } });
+      out.push({ name: p.name, mode: full.mode || "auto", ...probed });
+    }
+    console.log(JSON.stringify({ results: out }, null, 2));
+    return;
+  }
+
+  throw new Error("用法: herdr-mobile peer mode <主机名> <auto|lan|tailscale|relay> | probe [主机名]");
+}
+
 async function cmdConfig(args) {
   const flags = parseFlags(args);
   const cfgPath = resolveConfigPath();
@@ -496,6 +541,8 @@ Usage:
   herdr-mobile join <pairUrl> [--name ALIAS] [--code CODE] [--no-register] [--replace]
   herdr-mobile tunnel <peerName> [remoteCmd...]
   herdr-mobile peers
+  herdr-mobile peer mode <name> <auto|lan|tailscale|relay>
+  herdr-mobile peer probe [name]
   herdr-mobile config [--relay-url URL] [--relay-key KEY] [--lan on|off] [--allow-machine on|off] [--port N] [--rotate]
   herdr-mobile service install|start|stop|restart|status [--with-proxy]`);
 }
@@ -510,6 +557,7 @@ try {
   else if (cmd === "join") await cmdJoin(rest);
   else if (cmd === "tunnel") await cmdTunnel(rest);
   else if (cmd === "peers") cmdPeers();
+  else if (cmd === "peer") await cmdPeer(rest);
   else if (cmd === "config") await cmdConfig(rest);
   else if (cmd === "service") await cmdService(rest);
   else usage();
