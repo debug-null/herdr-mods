@@ -478,3 +478,173 @@ test("runTunnel prefers direct LAN when reachable and falls back to Relay otherw
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("/ws/core heartbeat keeps healthy tunnels alive, fails fast on blackhole, and cleans up idle server children", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mobile-hb-"));
+  const configPath = path.join(dir, "config.json");
+  const peersPath = path.join(dir, "peers.json");
+  let lastChild = null;
+  let lastChildExited = null;
+
+  const adapter = {
+    async getSnapshot() {
+      return { ts: Date.now(), hostName: "hb-mac", needsYou: [], bots: [], terminals: [], groups: [], events: [], schedules: [] };
+    },
+    async readScreen(addr) {
+      return { addr, terminal: null, raw: "", clean: "", lines: [], quickActions: [], updatedAt: Date.now() };
+    },
+    spawnCoreConnect() {
+      const child = spawn(
+        process.execPath,
+        ["-e", 'process.stdin.on("data",(c)=>process.stdout.write(c));process.stdin.on("end",()=>process.exit(0));'],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      lastChild = child;
+      lastChildExited = new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+      return child;
+    },
+    startWatcher() {},
+    stopWatcher() {},
+  };
+
+  const srv = createMobileServer({
+    configPath,
+    port: 0,
+    allowMachine: true,
+    coreIdleTimeoutMs: 180,
+    config: {
+      version: 1,
+      port: 0,
+      lanEnabled: false,
+      allowMachine: true,
+      relayUrl: "",
+      relayKey: "",
+      connectCode: "hb-test-connect-code-1234567890",
+      devices: [],
+    },
+    adapter,
+    enableWatcher: false,
+  });
+  await srv.start();
+
+  // Mock blackhole server: accepts /ws/core, answers auth with ready, then ignores pings forever.
+  const blackholeServer = http.createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, service: "herdr-mobile", nodeId: "blackhole0000000" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const blackholeWs = attachWebSocketServer(blackholeServer, (ws) => {
+    ws.onMessage((raw, isBinary) => {
+      if (isBinary) return;
+      try {
+        const msg = JSON.parse(raw);
+        if (msg?.type === "auth") {
+          ws.send(JSON.stringify({ type: "ready", hostName: "blackhole", nodeId: "blackhole0000000" }));
+        }
+      } catch {
+        // Ignore invalid JSON.
+      }
+    });
+  });
+  await new Promise((resolve) => blackholeServer.listen(0, "127.0.0.1", resolve));
+  const blackholeUrl = `http://127.0.0.1:${blackholeServer.address().port}`;
+
+  try {
+    const localBase = `http://127.0.0.1:${srv.getPort()}`;
+    const status = await fetch(`${localBase}/api/admin/status`).then((r) => r.json());
+    const pairUrl = status.activeMachineInvite.localPairUrl || `${localBase}/#p=${status.activeMachineInvite.code}`;
+    const peer = await runJoin({ url: pairUrl, name: "hb-peer", register: false, peersPath });
+    savePeer({ ...peer, mode: "lan", lanUrl: localBase, relayUrl: "", baseUrl: localBase }, peersPath);
+
+    // 1. Healthy tunnel survives > coreIdleTimeoutMs via ping/pong cycles, then echoes payload cleanly
+    const stdin1 = new PassThrough();
+    const stdout1 = new PassThrough();
+    const out1 = [];
+    stdout1.on("data", (c) => out1.push(c));
+    const t1 = runTunnel({
+      peerName: "hb-peer",
+      peersPath,
+      pingIntervalMs: 50,
+      pongTimeoutMs: 150,
+      stdin: stdin1,
+      stdout: stdout1,
+      stderr: new PassThrough(),
+    });
+    await new Promise((r) => setTimeout(r, 260));
+    stdin1.write(Buffer.from("ALIVE_AFTER_HB"));
+    stdin1.end();
+    assert.equal(await t1, 0);
+    assert.equal(Buffer.concat(out1).toString("utf8"), "ALIVE_AFTER_HB");
+
+    // 2. Blackhole server triggers fast client heartbeat timeout (< 1000ms)
+    savePeer(
+      {
+        ...peer,
+        name: "bh-peer",
+        mode: "lan",
+        lanUrl: blackholeUrl,
+        relayUrl: "",
+        baseUrl: blackholeUrl,
+        nodeId: "blackhole0000000",
+      },
+      peersPath,
+    );
+    const bhStderr = new PassThrough();
+    const bhErrChunks = [];
+    bhStderr.on("data", (c) => bhErrChunks.push(c));
+    const t0 = Date.now();
+    await assert.rejects(
+      () =>
+        runTunnel({
+          peerName: "bh-peer",
+          peersPath,
+          pingIntervalMs: 50,
+          pongTimeoutMs: 150,
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: bhStderr,
+        }),
+      /心跳超时/,
+    );
+    assert.ok(Date.now() - t0 < 1000, "Blackhole heartbeat timeout should fail fast");
+    assert.ok(Buffer.concat(bhErrChunks).toString("utf8").includes("heartbeat timeout"));
+
+    // 3. Silent authenticated client is torn down by server idle watchdog and child process exits
+    const silentWs = new WebSocket(coreWsUrl(localBase));
+    silentWs.binaryType = "arraybuffer";
+    await new Promise((resolve, reject) => {
+      silentWs.addEventListener("open", () => {
+        silentWs.send(JSON.stringify({ type: "auth", token: peer.token }));
+      });
+      silentWs.addEventListener("message", (event) => {
+        if (typeof event.data === "string" && JSON.parse(event.data).type === "ready") resolve();
+      });
+      silentWs.addEventListener("error", () => reject(new Error("silent ws error")));
+    });
+    assert.ok(lastChild, "spawnCoreConnect should have been called");
+    const statusBefore = await fetch(`${localBase}/api/admin/status`).then((r) => r.json());
+    assert.equal(statusBefore.activeCoreTunnels, 1);
+
+    await Promise.race([
+      lastChildExited,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("idle watchdog did not kill child")), 1500)),
+    ]);
+    await new Promise((r) => setTimeout(r, 40));
+    const statusAfter = await fetch(`${localBase}/api/admin/status`).then((r) => r.json());
+    assert.equal(statusAfter.activeCoreTunnels, 0, "activeCoreTunnels should return to 0 after idle teardown");
+    try {
+      silentWs.close();
+    } catch {
+      // Already closed by server.
+    }
+  } finally {
+    blackholeWs.dispose();
+    await new Promise((r) => blackholeServer.close(() => r()));
+    await srv.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

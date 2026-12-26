@@ -13,8 +13,10 @@ const DEFAULT_CLI = path.join(__dirname, "herdr-mobile");
 
 const SAFE_SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const DEFAULT_LAN_TIMEOUT_MS = 600;
-const DEFAULT_TS_TIMEOUT_MS = 800;
+const DEFAULT_TS_TIMEOUT_MS = 2000;
 const DEFAULT_RELAY_TIMEOUT_MS = 2500;
+const DEFAULT_PING_INTERVAL_MS = 10_000;
+const DEFAULT_PONG_TIMEOUT_MS = 8_000;
 
 export function defaultHerdrCoreBin() {
   if (process.env.HERDR_CORE_BIN) return process.env.HERDR_CORE_BIN;
@@ -324,13 +326,27 @@ export function listSavedPeers(peersPath) {
   }));
 }
 
-function connectCandidate({ candidate, peer, session, stdin, stdout, stderr, onPeerUpdate, bufferedStdin, isStdinEnded }) {
+function connectCandidate({
+  candidate,
+  peer,
+  session,
+  stdin,
+  stdout,
+  stderr,
+  onPeerUpdate,
+  bufferedStdin,
+  isStdinEnded,
+  pingIntervalMs,
+  pongTimeoutMs,
+}) {
   const wsUrl = coreWsUrl(candidate.url);
   const t0 = Date.now();
   return new Promise((resolve, reject) => {
     let settled = false;
     let ready = false;
     let exitCode = 0;
+    let pingTimer = null;
+    let pongTimer = null;
 
     let ws;
     try {
@@ -341,7 +357,47 @@ function connectCandidate({ candidate, peer, session, stdin, stdout, stderr, onP
     }
     ws.binaryType = "arraybuffer";
 
+    const clearPongTimer = () => {
+      if (pongTimer) {
+        clearTimeout(pongTimer);
+        pongTimer = null;
+      }
+    };
+
+    const stopHeartbeat = () => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      clearPongTimer();
+    };
+
+    const startHeartbeat = () => {
+      stopHeartbeat();
+      if (!(pingIntervalMs > 0)) return;
+      pingTimer = setInterval(() => {
+        if (settled || !ready || ws.readyState !== WebSocket.OPEN || pongTimer) return;
+        try {
+          ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+        } catch {
+          finish(1, new Error("隧道发送心跳失败"));
+          return;
+        }
+        if (pongTimeoutMs > 0) {
+          pongTimer = setTimeout(() => {
+            pongTimer = null;
+            if (settled || !ready) return;
+            stderr.write(`herdr-mobile tunnel: heartbeat timeout (${candidate.transport})\n`);
+            finish(1, new Error("隧道心跳超时"));
+          }, pongTimeoutMs);
+          pongTimer.unref?.();
+        }
+      }, pingIntervalMs);
+      pingTimer.unref?.();
+    };
+
     const cleanup = () => {
+      stopHeartbeat();
       stdin.off("data", onStdinData);
       stdin.off("end", onStdinEnd);
     };
@@ -393,6 +449,7 @@ function connectCandidate({ candidate, peer, session, stdin, stdout, stderr, onP
     });
 
     ws.addEventListener("message", (event) => {
+      clearPongTimer();
       if (typeof event.data === "string") {
         let msg;
         try {
@@ -405,12 +462,19 @@ function connectCandidate({ candidate, peer, session, stdin, stdout, stderr, onP
           ready = true;
           const rttMs = Number.isFinite(candidate.rttMs) ? candidate.rttMs : Date.now() - t0;
           onPeerUpdate(msg, candidate.transport, rttMs);
+          startHeartbeat();
           while (bufferedStdin.length > 0 && ws.readyState === WebSocket.OPEN) {
             ws.send(bufferedStdin.shift());
           }
           if (isStdinEnded.value && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: "eof" }));
           }
+        } else if (msg.type === "ping") {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+          }
+        } else if (msg.type === "pong") {
+          return;
         } else if (msg.type === "stderr" && msg.text) {
           stderr.write(msg.text);
         } else if (msg.type === "error") {
@@ -460,6 +524,8 @@ export async function runTunnel({
   peersPath,
   lanTimeoutMs = DEFAULT_LAN_TIMEOUT_MS,
   tailscaleTimeoutMs = DEFAULT_TS_TIMEOUT_MS,
+  pingIntervalMs = DEFAULT_PING_INTERVAL_MS,
+  pongTimeoutMs = DEFAULT_PONG_TIMEOUT_MS,
   stdin = process.stdin,
   stdout = process.stdout,
   stderr = process.stderr,
@@ -595,6 +661,8 @@ export async function runTunnel({
         onPeerUpdate,
         bufferedStdin,
         isStdinEnded,
+        pingIntervalMs,
+        pongTimeoutMs,
       });
     } catch (err) {
       lastErr = err;

@@ -58,6 +58,7 @@ export function attachWebSocketServer(httpServer, onSocket, { maxMessageBytes = 
       ].join("\r\n"),
     );
     tcpSocket.setNoDelay?.(true);
+    tcpSocket.setKeepAlive?.(true, 15_000);
 
     const id = `ws_${nextWsId++}`;
     let open = true;

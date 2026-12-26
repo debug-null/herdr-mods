@@ -441,8 +441,24 @@ async function cmdService(args) {
 
     if (action === "install" || action === "restart") {
       runLaunchctl(["bootout", target], true);
-      await sleep(150);
-      runLaunchctl(["bootstrap", domain, plist]);
+      const unloadDeadline = Date.now() + 2000;
+      while (Date.now() < unloadDeadline && isServiceLoaded(target)) {
+        await sleep(100);
+      }
+      let lastBootErr = null;
+      let bootstrapped = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const res = runLaunchctl(["bootstrap", domain, plist], true);
+        if (res.ok) {
+          bootstrapped = true;
+          break;
+        }
+        lastBootErr = res.out || "launchctl bootstrap 失败";
+        await sleep(250);
+      }
+      if (!bootstrapped) {
+        throw new Error(String(lastBootErr).trim() || "launchctl bootstrap 失败");
+      }
       runLaunchctl(["kickstart", "-k", target], true);
     } else {
       if (!isServiceLoaded(target)) {

@@ -132,6 +132,7 @@ export function createMobileServer(opts = {}) {
   const invites = createInviteStore(opts.inviteTtlMs);
   const pairLimiter = createRateLimiter(opts.pairRateLimit || 10, 60_000);
   const enableWatcher = opts.enableWatcher !== false;
+  const coreIdleTimeoutMs = Number.isFinite(opts.coreIdleTimeoutMs) ? opts.coreIdleTimeoutMs : 45_000;
 
   // Authenticated WS clients: clientObj = { socket, deviceId, watchAddr, lastScreenHash, authTimer }
   const wsClients = new Set();
@@ -276,6 +277,10 @@ export function createMobileServer(opts = {}) {
 
   function teardownCoreEntry(entry, code = 4403, reason = "Tunnel closed") {
     clearTimeout(entry.authTimer);
+    if (entry.idleTimer) {
+      clearInterval(entry.idleTimer);
+      entry.idleTimer = null;
+    }
     coreSockets.delete(entry);
     if (entry.child) {
       const child = entry.child;
@@ -396,6 +401,8 @@ export function createMobileServer(opts = {}) {
       deviceId: null,
       child: null,
       authTimer: null,
+      idleTimer: null,
+      lastActivityAt: Date.now(),
     };
     coreSockets.add(entry);
 
@@ -405,6 +412,7 @@ export function createMobileServer(opts = {}) {
     entry.authTimer.unref?.();
 
     socket.onMessage((raw, isBinary) => {
+      entry.lastActivityAt = Date.now();
       if (!entry.deviceId) {
         if (isBinary) {
           teardownCoreEntry(entry, 4401, "Authentication required");
@@ -463,6 +471,15 @@ export function createMobileServer(opts = {}) {
             relayBaseUrl: currentRelayBaseUrl(),
           }),
         );
+        if (coreIdleTimeoutMs > 0) {
+          const checkEvery = Math.max(50, Math.min(10_000, Math.floor(coreIdleTimeoutMs / 3)));
+          entry.idleTimer = setInterval(() => {
+            if (Date.now() - entry.lastActivityAt > coreIdleTimeoutMs) {
+              teardownCoreEntry(entry, 1006, "Heartbeat timeout");
+            }
+          }, checkEvery);
+          entry.idleTimer.unref?.();
+        }
 
         child.stdout?.on("data", (chunk) => {
           if (socket.isOpen()) socket.send(Buffer.from(chunk));
@@ -480,6 +497,10 @@ export function createMobileServer(opts = {}) {
         });
         child.on("exit", (code, signal) => {
           const exitCode = code ?? (signal ? 1 : 0);
+          if (entry.idleTimer) {
+            clearInterval(entry.idleTimer);
+            entry.idleTimer = null;
+          }
           entry.child = null;
           coreSockets.delete(entry);
           if (socket.isOpen()) {
@@ -510,6 +531,8 @@ export function createMobileServer(opts = {}) {
         }
       } else if (msg?.type === "ping") {
         if (socket.isOpen()) socket.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+      } else if (msg?.type === "pong") {
+        return;
       }
     });
 
