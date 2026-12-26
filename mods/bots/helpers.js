@@ -4,6 +4,12 @@
 export const BOTS_VERSION_KEY = "bots.version";
 export const BOTS_SPACES_KEY = "bots.spaces";
 export const SHELF_NODE_ID = "bots-shelf";
+export const RIBBON_NODE_ID = "bot-ribbon";
+export const RIBBON = { base: 42, withNeeds: 82 };
+
+export function ribbonHeight(hasNeeds) {
+  return hasNeeds ? RIBBON.withNeeds : RIBBON.base;
+}
 
 export const MASCOT_CODES = [
   "A1", "B1", "D1", "E1", "F1", "G1", "H1", "H2", "I1", "J1",

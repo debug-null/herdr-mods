@@ -414,6 +414,13 @@ def cmd_follow(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_stop(args: argparse.Namespace) -> int:
+    rc = _collab(lambda c: collab.stop(c, args.task, owner=args.owner, kill=args.kill))
+    if rc == 0:
+        _bump_ui()
+    return rc
+
+
 def cmd_answer(args: argparse.Namespace) -> int:
     rc = _collab(lambda c: collab.answer(c, args.log_id, _text(args)))
     if rc == 0:
@@ -476,6 +483,10 @@ def cmd_tasks(_args: argparse.Namespace) -> int:
         return collab.side_tasks(bot["id"] if bot else None)
 
     return _collab(mine)
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    return _collab(lambda c: extras.log_recent(c, limit=max(1, min(100, args.limit))))
 
 
 def cmd_sync(_args: argparse.Namespace) -> int:
@@ -548,7 +559,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fl.add_argument("--owner")
     sp_fl.add_argument("text")
     sp_fl.set_defaults(func=cmd_follow)
+    sp_st = sub.add_parser("stop", help="打断支线当前一轮（默认不杀进程；加 --kill 彻底结束）")
+    sp_st.add_argument("task", help="支线标题、名称或终端地址")
+    sp_st.add_argument("--owner")
+    sp_st.add_argument("--kill", action="store_true", help="彻底结束并清理该支线终端")
+    sp_st.set_defaults(func=cmd_stop)
     sub.add_parser("tasks", help="列出还开着的支线").set_defaults(func=cmd_tasks)
+    sp_ev = sub.add_parser("events", help="列出所有 Bot 最近的任务动态")
+    sp_ev.add_argument("--limit", type=int, default=30)
+    sp_ev.set_defaults(func=cmd_events)
 
     sp_an = sub.add_parser("answer", help="主人答复一条“等你决定”")
     sp_an.add_argument("log_id", type=int)

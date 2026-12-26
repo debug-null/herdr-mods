@@ -95,6 +95,21 @@ def log_list(conn: sqlite3.Connection, bot_id: str, limit: int = 30) -> list[dic
     return [{**dict(r), "options": json.loads(r["options"] or "[]")} for r in rows]
 
 
+def log_recent(conn: sqlite3.Connection, limit: int = 30) -> list[dict[str, Any]]:
+    ensure_log(conn)
+    rows = conn.execute(
+        """
+        SELECT l.*, b.name AS bot_name
+        FROM bot_log l
+        LEFT JOIN bots b ON b.id = l.bot_id
+        ORDER BY l.updated_at DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [{**dict(r), "options": json.loads(r["options"] or "[]")} for r in rows]
+
+
 def log_get(conn: sqlite3.Connection, log_id: int) -> dict[str, Any] | None:
     ensure_log(conn)
     row = conn.execute("SELECT * FROM bot_log WHERE id = ?", (log_id,)).fetchone()

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   BOT_AGENT_CATALOG,
   MASCOT_CODES,
+  RIBBON,
+  RIBBON_NODE_ID,
   SHELF,
   agentLeft,
   botView,
@@ -10,6 +12,7 @@ import {
   lastOutput,
   linkedBot,
   mascotPath,
+  ribbonHeight,
   shelfHeight,
   sideTasks,
   topicOf,
@@ -288,6 +291,14 @@ test("shelfHeight sizes the shelf by bot rows and side-task rows, capped at 420p
   assert.equal(shelfHeight({ taskCounts: [2] }), 36 + 8 + 46 + 2 * 28);
   assert.equal(shelfHeight({ taskCounts: [1, 2] }), 36 + 8 + 2 * 46 + 3 * 28);
   assert.equal(shelfHeight({ taskCounts: [20] }), SHELF.max);
+});
+
+test("ribbonHeight sizes the top command ribbon for normal and needs states", () => {
+  assert.equal(RIBBON_NODE_ID, "bot-ribbon");
+  assert.equal(ribbonHeight(false), RIBBON.base);
+  assert.equal(ribbonHeight(true), RIBBON.withNeeds);
+  assert.equal(RIBBON.base, 42);
+  assert.equal(RIBBON.withNeeds, 82);
 });
 
 test("memory fact helpers parse, append, dedupe and remove bullets cleanly", () => {

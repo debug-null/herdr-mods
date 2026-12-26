@@ -1,0 +1,15 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "全局提醒中心",
+      "command": "notifications.open",
+      "words": "alerts bell notifications inbox 提醒 通知 定时任务"
+    },
+    {
+      "title": "提醒全部标为已读",
+      "command": "notifications.mark-all-read",
+      "words": "notifications read clear 已读"
+    }
+  ]
+}

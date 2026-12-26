@@ -4,6 +4,10 @@
     "name": "main-usage",
     "version": "0.1.16"
   },
+  "theme": {
+    "dark": "obsidian",
+    "light": "nord-snow"
+  },
   "type": "row",
   "children": [
     {
@@ -189,33 +193,55 @@
               },
               "children": [
                 {
-                  "id": "main",
-                  "type": "block",
-                  "content": {
-                    "tab": "active",
-                    "pane": {
-                      "header": {
-                        "content": {
-                          "mod": "pane"
-                        },
-                        "reveal": "always",
-                        "height": 30,
-                        "position": "top"
+                  "id": "main-wrap",
+                  "type": "column",
+                  "resizable": false,
+                  "children": [
+                    {
+                      "id": "bot-ribbon",
+                      "type": "block",
+                      "content": {
+                        "mod": "bots",
+                        "props": {
+                          "mode": "ribbon"
+                        }
                       },
-                      "background": "background",
-                      "border": {
-                        "width": 1,
-                        "color": "border"
+                      "size": {
+                        "px": 42
                       },
-                      "focus": {
-                        "width": 1,
-                        "color": "accent"
-                      },
-                      "radius": 10,
-                      "gap": 8,
-                      "lone": true
+                      "hidden": true
+                    },
+                    {
+                      "id": "main",
+                      "type": "block",
+                      "content": {
+                        "tab": "active",
+                        "pane": {
+                          "header": {
+                            "content": {
+                              "mod": "pane"
+                            },
+                            "reveal": "always",
+                            "height": 30,
+                            "position": "top"
+                          },
+                          "background": "background",
+                          "border": {
+                            "width": 1,
+                            "color": "border"
+                          },
+                          "focus": {
+                            "width": 1,
+                            "color": "accent"
+                          },
+                          "radius": 10,
+                          "gap": 8,
+                          "lone": true,
+                          "focus_lone": false
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "id": "panel",
@@ -266,27 +292,9 @@
                           "content": {
                             "mod": "image-annotate"
                           }
-                        },
-                        {
-                          "id": "bot-inspector",
-                          "type": "block",
-                          "content": {
-                            "mod": "bots",
-                            "props": {
-                              "mode": "settings"
-                            }
-                          }
                         }
                       ],
-                      "active": "files",
-                      "header": {
-                        "content": {
-                          "mod": "panel-tabs"
-                        },
-                        "height": 34,
-                        "position": "top",
-                        "reveal": "always"
-                      }
+                      "active": "files"
                     }
                   ],
                   "size": {
@@ -315,6 +323,18 @@
           "resizable": false
         }
       ],
+      "resizable": false
+    },
+    {
+      "id": "right-rail",
+      "type": "block",
+      "content": {
+        "mod": "right-rail"
+      },
+      "size": {
+        "px": 44
+      },
+      "background": "chrome",
       "resizable": false
     }
   ],
@@ -351,6 +371,14 @@
       "id": "archive-ctrl",
       "content": {
         "mod": "archive"
+      },
+      "edge": "bottom",
+      "align": "start"
+    },
+    {
+      "id": "notifications-ctrl",
+      "content": {
+        "mod": "notifications"
       },
       "edge": "bottom",
       "align": "start"

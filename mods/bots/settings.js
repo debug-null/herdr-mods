@@ -8,10 +8,12 @@ import {
   agents,
   appHome,
   checking,
+  closeOverlay,
   exec,
   hc,
   home,
   notify,
+  props,
   readTextFile,
   run,
   setShared,
@@ -41,9 +43,9 @@ import {
 import { appendMemoryFact, parseMemoryFactMeta, parseMemoryFacts, removeMemoryFactByIndex } from "./memory.js";
 
 const TABS = [
-  ["now", "现状"],
-  ["tools", "工具"],
-  ["self", "人设和记忆"],
+  ["now", "现状与定时"],
+  ["tools", "工具与 MCP"],
+  ["self", "人设与记忆"],
   ["settings", "设置"],
 ];
 
@@ -76,11 +78,14 @@ function avatarOf(bot, size, t, radius = 8) {
 /** The `settings` mode of the bots mod; main.js forwards init and render. */
 export class BotSettings {
   init(cx) {
+    const p = props() ?? {};
+    this.isDrawer = p.mode === "drawer";
+    this.fixedBotId = p.botId || null;
     this.bots = [];
     this.bot = null;
     this.persona = { soul: "", memory: "" };
     this.skills = [];
-    this.tab = "now";
+    this.tab = ["now", "tools", "self", "settings"].includes(p.tab) ? p.tab : "now";
     this.log = [];
     this.mcp = [];
     this.inherited = [];
@@ -88,6 +93,9 @@ export class BotSettings {
     this.live = {};
     this.hot = null;
     this.focusedInput = null;
+    this.shown = !this.isDrawer;
+    this._seenTabAt = shared("bots.inspector.tab")?.at || 0;
+    if (this.isDrawer) this.handle = cx.focus_handle();
 
     this.mcpInput = this.input("mcp", "URL 或启动命令", (cx) => this.addMcp(cx));
     this.timeInput = this.input("time", "09:00", (cx) => this.addSchedule(cx));
@@ -102,13 +110,26 @@ export class BotSettings {
     this.modelInput = this.input("model", "留空则用该 Agent 的默认模型", (cx) => this.saveModel(cx));
     if (checking()) return;
 
-    cx.timer.every(300, (cx) => {
-      const req = shared("bots.inspector.tab");
-      if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
-        this._seenTabAt = req.at;
-        this.tab = req.tab;
-        this.editing = false;
+    if (this.isDrawer) {
+      this.handle?.focus();
+      cx.timer.after(16, (cx) => {
+        this.shown = true;
         cx.notify();
+      });
+      const initialBotId = this.shownBot();
+      this._key = `${initialBotId}|${shared(BOTS_VERSION_KEY) || 0}`;
+      this.load(initialBotId, cx);
+    }
+
+    cx.timer.every(300, (cx) => {
+      if (!this.isDrawer) {
+        const req = shared("bots.inspector.tab");
+        if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {
+          this._seenTabAt = req.at;
+          this.tab = req.tab;
+          this.editing = false;
+          cx.notify();
+        }
       }
       const botId = this.shownBot();
       const key = `${botId}|${shared(BOTS_VERSION_KEY) || 0}`;
@@ -177,8 +198,9 @@ export class BotSettings {
     });
   }
 
-  /** The panel follows the space on screen. */
+  /** The panel follows the space on screen unless opened as a drawer for one bot. */
   shownBot() {
+    if (this.fixedBotId) return this.fixedBotId;
     const active = spaces().find((x) => x.active)?.id;
     const map = shared(BOTS_SPACES_KEY) || {};
     return Object.keys(map).find((id) => map[id] === active) || null;
@@ -235,6 +257,7 @@ export class BotSettings {
       return cx.notify();
     }
     const switched = this.bot?.id !== botId;
+    const hadBot = Boolean(this.bot);
     if (switched) {
       this.bot = null;
       this.error = null;
@@ -243,7 +266,7 @@ export class BotSettings {
       this.avatarsExpanded = false;
       this.soulDirty = false;
       this.confirmDelete = false;
-      this.tab = "now";
+      if (hadBot && !this.fixedBotId) this.tab = "now";
       this.live = {};
       this.needsRestart = false;
       cx.notify();
@@ -414,7 +437,12 @@ export class BotSettings {
       }
       await botCli(["delete", bot.id, "--json"]);
       this.bot = null;
-      run("layout.hide", { id: "panel" });
+      if (this.isDrawer) {
+        const ov = props()?.overlay;
+        if (ov) closeOverlay(ov);
+      } else {
+        run("layout.hide", { id: "panel" });
+      }
       notify({ title: `已删除${bot.name}`, body: "人设和记忆移到了 bots/.trash，可以找回", level: "info", timeout: 4000 });
     }, "没能删除");
   }
@@ -622,7 +650,7 @@ export class BotSettings {
 
     return v_flex()
       .w_full()
-      .gap(18)
+      .gap(14)
       .when(needs.length > 0 || view.term?.status === "blocked", (el) =>
         el.child(
           v_flex()
@@ -1324,18 +1352,65 @@ export class BotSettings {
 
   render() {
     const t = theme();
-    const frame = v_flex().id("bot-settings").size_full().min_h(0).bg(t.chrome).overflow_hidden();
+    const closeDrawer = () => {
+      const ov = props()?.overlay;
+      if (ov) closeOverlay(ov);
+    };
+    const frame = this.isDrawer
+      ? v_flex()
+          .id("bot-settings-drawer")
+          .relative()
+          .size_full()
+          .min_h(0)
+          .rounded(13)
+          .bg(t.popover)
+          .border_1()
+          .border_color(t.border)
+          .shadow_lg()
+          .overflow_hidden()
+          .top(this.shown ? 0 : 7)
+          .opacity(this.shown ? 1 : 0)
+          .transition("opacity", { duration: 150, easing: "ease-out" })
+          .spring("top", { response: 170, damping: 0.9 })
+          .track_focus(this.handle)
+          .on_key_down((e, cx) => {
+            if (e.key === "escape" && !this.focusedInput) {
+              cx.stop_propagation();
+              closeDrawer();
+            }
+          })
+      : v_flex().id("bot-settings").size_full().min_h(0).bg(t.chrome).overflow_hidden();
     const bot = this.bot;
     if (!bot) {
       return frame
-        .items_center()
-        .justify_center()
-        .p(24)
+        .when(this.isDrawer, (el) =>
+          el.child(
+            h_flex()
+              .w_full()
+              .h(44)
+              .px(16)
+              .flex_none()
+              .items_center()
+              .justify_between()
+              .border_b(1)
+              .border_color(t.border)
+              .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Bot 详情"))
+              .child(this.smallIconButton("drawer-empty-close", "x", "关闭 (Esc)", t, closeDrawer)),
+          ),
+        )
         .child(
-          div()
-            .text_size(12.5)
-            .text_color(this.error ? t.blocked : t.muted)
-            .child(this.error ? `没能读取这个 Bot：${this.error}` : this.shownBot() ? "正在读取" : "在左栏点一个 Bot，这里显示它的现状"),
+          v_flex()
+            .flex_1()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .p(24)
+            .child(
+              div()
+                .text_size(12.5)
+                .text_color(this.error ? t.blocked : t.muted)
+                .child(this.error ? `没能读取这个 Bot：${this.error}` : this.shownBot() ? "正在读取" : "在左栏点一个 Bot，这里显示它的现状"),
+            ),
         );
     }
     const view = botView(bot, { terminals: terminals(), agents: agents(), bots: this.bots });
@@ -1412,15 +1487,22 @@ export class BotSettings {
                   .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(toneText).child(shortStatus)),
               ),
           )
-          .when(Boolean(view.term), (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .gap(5)
-                .items_center()
-                .child(this.smallIconButton("hdr-term", "terminal", "聚焦 Bot 终端", t, () => run("agent.focus", { terminal: view.term.address })))
-                .child(this.smallIconButton("hdr-restart", "refresh", "重启 Bot（保留对话）", t, (cx) => this.restart(cx), { off: this.busy === "restart" || view.term?.status === "working" })),
-            ),
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(5)
+              .items_center()
+              .when(Boolean(view.term), (el) =>
+                el
+                  .child(this.smallIconButton("hdr-term", "terminal", "聚焦 Bot 终端", t, () => {
+                    if (this.isDrawer) closeDrawer();
+                    run("agent.focus", { terminal: view.term.address });
+                  }))
+                  .child(this.smallIconButton("hdr-restart", "refresh", "重启 Bot（保留对话）", t, (cx) => this.restart(cx), { off: this.busy === "restart" || view.term?.status === "working" })),
+              )
+              .when(this.isDrawer, (el) =>
+                el.child(this.smallIconButton("hdr-close", "x", "关闭 (Esc)", t, closeDrawer)),
+              ),
           ),
       )
       .child(

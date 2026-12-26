@@ -32,6 +32,7 @@ import {
   BOTS_VERSION_KEY,
   BOT_AGENT_CATALOG,
   BOT_PALETTE,
+  RIBBON_NODE_ID,
   SHELF,
   SHELF_NODE_ID,
   agentLeft,
@@ -43,6 +44,7 @@ import {
   mascotPath,
   shelfHeight,
 } from "./helpers.js";
+import { BotRibbon } from "./ribbon.js";
 import { BotSettings } from "./settings.js";
 
 const BOT_CLI = () => `${appHome()}/bots/bot`;
@@ -121,7 +123,12 @@ export default class BotsShelfView extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.mode = p.mode || "shelf";
-    if (this.mode === "settings") {
+    if (this.mode === "ribbon") {
+      this.ribbon = new BotRibbon();
+      this.ribbon.init(cx);
+      return;
+    }
+    if (this.mode === "settings" || this.mode === "drawer") {
       this.settings = new BotSettings();
       this.settings.init(cx);
       return;
@@ -294,6 +301,7 @@ export default class BotsShelfView extends View {
         this.loadBundle(cx, false);
       }
       this.publishSpaces();
+      this.syncRibbonVisibility();
       this.syncShelfHeight(cx);
     });
     // Minutes on side tasks, and the session each bot would resume.
@@ -329,6 +337,19 @@ export default class BotsShelfView extends View {
       if (id && tm.state === "live" && tm.labels["herdr.space"]) map[id] = tm.labels["herdr.space"];
     }
     if (JSON.stringify(shared(BOTS_SPACES_KEY) ?? {}) !== JSON.stringify(map)) setShared(BOTS_SPACES_KEY, map);
+  }
+
+  /** Show the top command ribbon only while viewing a Bot's own space. */
+  syncRibbonVisibility() {
+    if (this.mode !== "shelf" || checking()) return;
+    const ribbonNode = findNode(layout(), RIBBON_NODE_ID);
+    if (!ribbonNode) return;
+    const activeSpaceId = spaces().find((s) => s.active)?.id;
+    const botSpaces = shared(BOTS_SPACES_KEY) || {};
+    const inBotSpace = Boolean(activeSpaceId && Object.values(botSpaces).includes(activeSpaceId));
+    if (Boolean(ribbonNode.hidden) === inBotSpace) {
+      run(inBotSpace ? "layout.show" : "layout.hide", { id: RIBBON_NODE_ID });
+    }
   }
 
   syncShelfHeight(cx = null) {
@@ -373,14 +394,34 @@ export default class BotsShelfView extends View {
     }
   }
 
+  openDrawer(botId, tab = "now") {
+    if (!botId) return;
+    if (this._drawerOverlayId) {
+      closeOverlay(this._drawerOverlayId);
+      this._drawerOverlayId = null;
+    }
+    this._drawerOverlayId = openOverlay({
+      mod: "bots",
+      kind: "dialog",
+      frame: "none",
+      width: 536,
+      height: 688,
+      props: { mode: "drawer", botId, tab },
+    });
+  }
+
   handleCommand(raw, cx) {
     const cmd = String(raw || "").trim();
+    const drawerMatch = /^drawer-(.+)-(now|tools|self|settings)$/.exec(cmd);
     const tabMatch = /^tab-(now|tools|self|settings)$/.exec(cmd);
     const spawnId = /^spawn-(.+)$/.exec(cmd)?.[1];
-    if (tabMatch) {
-      setShared("bots.inspector.tab", { tab: tabMatch[1], at: Date.now() });
-      run("layout.select", { stack: "panel-body", child: "bot-inspector" });
-      run("layout.show", { id: "panel" });
+    if (drawerMatch) {
+      this.openDrawer(drawerMatch[1], drawerMatch[2]);
+    } else if (tabMatch) {
+      const activeSpaceId = spaces().find((s) => s.active)?.id;
+      const botSpaces = shared(BOTS_SPACES_KEY) || {};
+      const activeBotId = Object.keys(botSpaces).find((id) => botSpaces[id] === activeSpaceId) || this.bots[0]?.id;
+      if (activeBotId) this.openDrawer(activeBotId, tabMatch[1]);
     } else if (spawnId) {
       const bot = this.bots.find((b) => b.id === spawnId);
       if (bot && !bot.machine) this.openSpawnModal(bot);
@@ -404,17 +445,13 @@ export default class BotsShelfView extends View {
     }
   }
 
-  /** Its terminal in the middle, what it is up to on the right. */
+  /** Its terminal in the middle, the slim command ribbon on top. */
   openBot(bot, cx) {
     const show = (space, tab) => {
       if (space) run("space.select", { id: space });
       if (tab) run("tab.select", { id: tab });
       this.publishSpaces();
-      // After the tab bar has restored this space's own panel.
-      cx.timer.after(120, () => {
-        run("layout.select", { stack: "panel-body", child: "bot-inspector" });
-        run("layout.show", { id: "panel" });
-      });
+      run("layout.show", { id: RIBBON_NODE_ID });
     };
     const term = homeTerminal(terminals(), bot.id);
     if (term && !agentLeft(term)) return show(term.labels["herdr.space"], term.labels["herdr.tab"]);
@@ -2036,7 +2073,8 @@ export default class BotsShelfView extends View {
   }
 
   render() {
-    if (this.mode === "settings") return this.settings.render();
+    if (this.mode === "ribbon") return this.ribbon.render();
+    if (this.mode === "settings" || this.mode === "drawer") return this.settings.render();
     if (this.mode === "create") return this.renderCreateModal();
     if (this.mode === "import") return this.renderImportModal();
     if (this.mode === "spawn") return this.renderSpawnModal();

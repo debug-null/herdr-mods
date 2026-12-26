@@ -14,6 +14,8 @@ import {
   playSound,
   readTextFile,
   run,
+  setShared,
+  shared,
   spaces,
   theme,
   writeTextFile,
@@ -129,10 +131,19 @@ export default class SchedEntry extends View {
       .then(() => true)
       .catch(() => false);
     if (!cleared) return;
+    const pushed = [];
     for (const line of raw.split("\n").filter(Boolean)) {
       try {
         const a = JSON.parse(line);
         const isErr = a.status === "err";
+        pushed.push({
+          id: a.id,
+          job: a.job,
+          status: a.status,
+          msg: a.msg || (isErr ? "执行失败" : "执行完成"),
+          ts: a.ts || Date.now() / 1000,
+          seq: Date.now() + pushed.length,
+        });
         notify({
           title: `定时任务 · ${a.job}`,
           body: a.msg || (isErr ? "执行失败" : "执行完成"),
@@ -142,6 +153,10 @@ export default class SchedEntry extends View {
         if (isErr) playSound("blocked");
         else playSound("done");
       } catch {}
+    }
+    if (pushed.length) {
+      const prev = Array.isArray(shared("notifications.push")) ? shared("notifications.push") : [];
+      setShared("notifications.push", [...prev, ...pushed].slice(-30));
     }
   }
 

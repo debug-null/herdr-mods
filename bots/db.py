@@ -279,6 +279,7 @@ def collab_section(bots_root: str, self_id: str) -> str:
 
     herdr-bot spawn --title "短标题" --cwd /项目绝对路径 [--write] "完整任务"
     herdr-bot follow "标题或终端地址" "补充说明"
+    herdr-bot stop "标题或终端地址"        # 打断跑偏的支线当前轮（不杀进程，可接着 follow）；加 --kill 结束
     herdr-bot tasks          # 你派出的 Agent 和状态
 
 - 它看不到你们的对话。任务里写全：主人的原话、你知道的背景、范围、怎样算做完、怎样验证。

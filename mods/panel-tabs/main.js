@@ -1,8 +1,8 @@
-// The tabs over a project's right panel. A bot's panel brings its own.
+// The tabs over the right utility panel.
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { layout, run, shared, spaces, theme } from "herdr";
+import { layout, run, shared, theme } from "herdr";
 
 const TABS = [
   ["files", "文件"],
@@ -28,11 +28,6 @@ export default class PanelTabs extends View {
     const root = layout();
     const active = find(root, "panel-body")?.active;
     const changes = shared("files-scm.summary")?.count ?? 0;
-    // A bot's inspector rides the same stack; keep the tab visible across its space.
-    const activeSpace = spaces().find((x) => x.active);
-    const botSpaces = shared("bots.spaces") || {};
-    const inBotSpace = Boolean(activeSpace && Object.values(botSpaces).includes(activeSpace.id));
-    const botTab = inBotSpace || active === "bot-inspector" ? [["bot-inspector", activeSpace?.name || "Bot"]] : [];
     return h_flex()
       .size_full()
       .px(12)
@@ -43,7 +38,7 @@ export default class PanelTabs extends View {
       .overflow_hidden()
       .children(
         // Routing is a setting: it shows only while it is open.
-        botTab.concat(TABS.filter(([id]) => find(root, id) && (id !== "routing" || active === id))).map(([id, label]) =>
+        TABS.filter(([id]) => find(root, id) && (id !== "routing" || active === id)).map(([id, label]) =>
           h_flex()
             .id(`panel-tab-${id}`)
             .h_full()

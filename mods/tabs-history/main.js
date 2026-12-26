@@ -136,6 +136,13 @@ export default class Tabs extends View {
       this.pending = null;
       if (!(first && !(space.id in this.panels))) {
         let stored = this.panels[space.id] ?? null;
+        if (stored === "bot-inspector") {
+          stored = null;
+          this.panels[space.id] = null;
+          try {
+            localStorage.setItem("panels", JSON.stringify(this.panels));
+          } catch {}
+        }
         if (stored === "changes") {
           stored = "files";
           this.panels[space.id] = "files";
@@ -333,14 +340,8 @@ export default class Tabs extends View {
     const activePanelId = panel && !panel.hidden ? body?.active ?? null : null;
 
     const basePanels = (shared("workspace.panels") ?? ["files"]).filter((p) => p !== "changes" && p !== "skills");
-    const enabled = [...new Set([...basePanels, "files", "routing", "history", "web", "actions", "images", "bot-inspector"])];
+    const enabled = [...new Set([...basePanels, "files", "routing", "history", "web", "actions", "images"])];
     if (!checking()) this.syncPanel(space, panel, body, enabled);
-
-    // The project panels' own tabs make no sense over a bot's panel.
-    const tabsNode = find(root, "panel-tabs");
-    if (!checking() && tabsNode && Boolean(tabsNode.hidden) !== (body?.active === "bot-inspector")) {
-      run(body?.active === "bot-inspector" ? "layout.hide" : "layout.show", { id: "panel-tabs" });
-    }
 
     return h_flex()
       .id("tabs-root")
@@ -390,30 +391,6 @@ export default class Tabs extends View {
         button("more", svg("mods/files-md/ellipsis.svg").size(14), () =>
           openOverlay({ mod: "tabs-history", kind: "popup", width: 220, height: 8 * 30 + 22, props: { moreMenu: true } }),
         ).tooltip("更多"),
-      )
-      .child(
-        h_flex()
-          .id("panel-toggle")
-          .h(26)
-          .px(6)
-          .gap(5)
-          .flex_none()
-          .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .tooltip(activePanelId ? "收起右侧面板" : "打开右侧面板")
-          .when(Boolean(activePanelId), (el) => el.bg(t.selected).text_color(t.foreground))
-          .when(!activePanelId, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .on_mouse_down("left", stop)
-          .on_click(() => {
-            if (activePanelId) return run("layout.hide", { id: "panel" });
-            const isBot = Object.values(shared("bots.spaces") ?? {}).includes(space?.id);
-            const last = body?.active === "bot-inspector" ? "files" : body?.active ?? "files";
-            run("layout.select", { stack: "panel-body", child: isBot ? "bot-inspector" : last });
-            run("layout.show", { id: "panel" });
-          })
-          .child(svg("mods/bots/icons/panel-right.svg").size(14))
-          .when(!activePanelId && changeCount > 0, (el) => el.child(div().text_size(11).text_color(t.muted).child(String(changeCount)))),
       )
       .when(w?.buttons, (el) =>
         el

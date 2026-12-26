@@ -304,6 +304,17 @@ class BotsDbTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "没有这个 Bot"):
             db.delete_bot(self.conn, bots_root=self.bots_root, bot_id="missing")
 
+    def test_log_recent_returns_events_across_bots_with_names(self):
+        a = db.create_bot(self.conn, bots_root=self.bots_root, bot_id="alpha", name="甲管家", agent="opencode")
+        b = db.create_bot(self.conn, bots_root=self.bots_root, bot_id="beta", name="乙管家", agent="claude")
+        extras.log_add(self.conn, a["id"], "task", "任务甲", state="done", summary="完成甲")
+        extras.log_add(self.conn, b["id"], "task", "任务乙", state="blocked", summary="卡住乙")
+        rows = extras.log_recent(self.conn, limit=10)
+        self.assertEqual(len(rows), 2)
+        names = {r["bot_id"]: r["bot_name"] for r in rows}
+        self.assertEqual(names["alpha"], "甲管家")
+        self.assertEqual(names["beta"], "乙管家")
+
     def test_cli_validation_errors_avoid_tracebacks(self):
         bot_cli = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bots", "bot")
         env = os.environ.copy()

@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -35,8 +36,60 @@ LABEL_TTL_MS = 30 * 60 * 1000
 TRUST_RE = re.compile(r"do you trust", re.I)
 
 
+_EXIT_KINDS = {
+    3: "not_found",
+    7: "needs_target",
+    9: "blocked",
+    10: "status_mismatch",
+    11: "finished",
+}
+
+
 class CollabError(RuntimeError):
     pass
+
+
+class CoreError(CollabError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str | None = None,
+        returncode: int = 1,
+        hint: str | None = None,
+        raw: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.returncode = returncode
+        self.hint = hint
+        self.raw = raw
+
+
+def _parse_core_error(stderr: str, stdout: str, returncode: int, bin_name: str) -> CoreError:
+    raw = (stderr or stdout or "").strip()
+    kind: str | None = None
+    hint: str | None = None
+    message = ""
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            err = payload["error"]
+            kind = str(err.get("kind") or "") or None
+            message = str(err.get("message") or "").strip()
+            hint = str(err.get("hint") or "").strip() or None
+    if not kind:
+        kind = _EXIT_KINDS.get(returncode)
+    if message and hint:
+        full_msg = f"{message}（{hint}）"
+    elif message:
+        full_msg = message
+    else:
+        full_msg = raw or f"{bin_name} exit {returncode}"
+    return CoreError(full_msg, kind=kind, returncode=returncode, hint=hint, raw=raw)
 
 
 def _find_bin(name: str, env: str) -> str:
@@ -50,13 +103,37 @@ def _run(argv: list[str], timeout: int = 60) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise CollabError(f"{os.path.basename(argv[0])} 无法运行：{exc}") from exc
     if r.returncode != 0:
-        msg = (r.stderr or r.stdout or "").strip()
-        raise CollabError(msg or f"{os.path.basename(argv[0])} exit {r.returncode}")
+        raise _parse_core_error(
+            r.stderr or "", r.stdout or "", r.returncode, os.path.basename(argv[0])
+        )
     return r.stdout
 
 
 def hc(*args: str, timeout: int = 90) -> str:
     return _run([_find_bin("herdr-core", "HERDR_CORE_BIN"), *args], timeout)
+
+
+def hc_send(
+    addr: str,
+    text: str,
+    *,
+    force: bool = False,
+    if_status: str | None = None,
+    wait: bool = False,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    args = ["send", addr, text]
+    if force:
+        args.append("--force")
+    if if_status:
+        args += ["--if", if_status]
+    if wait:
+        args.append("--wait")
+    out = hc(*args, timeout=timeout).strip()
+    try:
+        return json.loads(out) if out else {}
+    except ValueError:
+        return {}
 
 
 def app_do(cmd: str, **kwargs: Any) -> dict[str, Any]:
@@ -100,7 +177,10 @@ def launch_argv(
     agent = (agent or "opencode").strip().lower()
     model = model if model and model != "default" else None
     effort = (effort or "").strip() or None
-    argv = [agent, *(mcp or [])]
+    argv = [agent]
+    if agent == "codex":
+        argv.append("--no-daemon")
+    argv += list(mcp or [])
     if agent == "codex" and session_id:
         argv += ["resume"]
     if model:
@@ -113,9 +193,10 @@ def launch_argv(
     if session_id:
         argv += {
             "opencode": ["--session", session_id],
+            "pi": ["--session", session_id],
             "codex": [session_id],
         }.get(agent, ["--resume", session_id])
-    if task and agent == "claude" and mcp:
+    if task and agent in ("claude", "pi") and (mcp or task.startswith("-")):
         argv.append("--")
     if task:
         argv += {"devin": ["--", task], "opencode": ["--prompt", task]}.get(agent, [task])
@@ -148,7 +229,7 @@ def find_home_terminal(bot: dict[str, Any]) -> dict[str, Any] | None:
     """The bot's live main terminal."""
     home = os.path.realpath(_home(bot))
     fallback = None
-    for t in json.loads(hc("ls", "--json")).get("terminals", []):
+    for t in json.loads(hc("ls", "--json", "--label", f"herdr.bot={bot['id']}")).get("terminals", []):
         if t.get("state") != "live" or os.path.realpath(t.get("cwd") or "") != home:
             continue
         full = get_terminal(t["address"])
@@ -163,6 +244,11 @@ def find_home_terminal(bot: dict[str, Any]) -> dict[str, Any] | None:
 
 def agent_running(term: dict[str, Any]) -> bool:
     """False once the agent exited and only its shell is left."""
+    if term.get("state") == "finished":
+        return False
+    status = (term.get("status") or {}).get("state")
+    if status in ("idle", "working", "blocked", "done", "error"):
+        return True
     argv = (term.get("foreground") or {}).get("argv") or []
     name = os.path.basename(argv[0]).lstrip("-") if argv else ""
     return bool(name) and name not in SHELLS
@@ -229,7 +315,7 @@ def tell_rules_changed(conn: sqlite3.Connection, bot: dict[str, Any]) -> bool:
     notice = _rules_notice(conn, bot)
     if not term or not agent_running(term) or not notice:
         return False
-    hc("send", term["address"], notice + "读完只回一句“已更新”。")
+    hc_send(term["address"], notice + "读完只回一句“已更新”。")
     _mark_rules_seen(conn, bot)
     return True
 
@@ -265,27 +351,39 @@ def _wait_agent(addr: str, timeout: float = 20.0) -> dict[str, Any]:
                 raise CollabError(f"Agent 启动后就退出了：\n{tail}")
             break
         if term and term.get("state") == "live" and agent_running(term):
+            status = (term.get("status") or {}).get("state")
+            if status == "error":
+                try:
+                    tail = hc("read", addr, "--lines", "12").strip()
+                except CollabError:
+                    tail = ""
+                raise CollabError(f"Agent 启动报错：\n{tail}" if tail else "Agent 启动报错")
+            if status in ("working", "done", "idle", "blocked"):
+                return term
             # If the agent has not reported status yet, give its TUI up to 2s to draw a prompt
             # so an immediate `hc send` is not swallowed during startup.
-            if not (term.get("status") or {}).get("state"):
-                for _ in range(4):
-                    try:
-                        screen = hc("read", addr, "--lines", "12")
-                    except CollabError:
-                        break
-                    if READY_PROMPT_RE.search(screen or ""):
-                        break
-                    time.sleep(0.5)
-                    latest = get_terminal(addr)
-                    if latest and latest.get("state") == "finished":
-                        tail = (screen or "").strip()
-                        raise CollabError(
-                            f"Agent 启动后就退出了：\n{tail}"
-                            if tail
-                            else "终端开了但 Agent 没跑起来——多半是模型名或启动参数不认"
-                        )
-                    if latest and (latest.get("status") or {}).get("state"):
-                        return latest
+            for _ in range(4):
+                try:
+                    screen = hc("read", addr, "--lines", "12")
+                except CollabError:
+                    break
+                if READY_PROMPT_RE.search(screen or ""):
+                    break
+                time.sleep(0.5)
+                latest = get_terminal(addr)
+                if latest and latest.get("state") == "finished":
+                    tail = (screen or "").strip()
+                    raise CollabError(
+                        f"Agent 启动后就退出了：\n{tail}"
+                        if tail
+                        else "终端开了但 Agent 没跑起来——多半是模型名或启动参数不认"
+                    )
+                latest_status = ((latest or {}).get("status") or {}).get("state")
+                if latest_status == "error":
+                    tail = (screen or "").strip()
+                    raise CollabError(f"Agent 启动报错：\n{tail}" if tail else "Agent 启动报错")
+                if latest_status in ("working", "done", "idle", "blocked"):
+                    return latest
             return term
         time.sleep(0.5)
     raise CollabError(
@@ -296,14 +394,18 @@ def _wait_agent(addr: str, timeout: float = 20.0) -> dict[str, Any]:
 
 def bot_terminals(bot: dict[str, Any]) -> list[dict[str, Any]]:
     """Live terminals that belong to this bot: its own and the side tasks it sent out."""
+    seen: set[str] = set()
     out = []
-    for t in json.loads(hc("ls", "--json")).get("terminals", []):
-        if t.get("state") != "live":
-            continue
-        full = get_terminal(t["address"]) or {}
-        labels = full.get("labels") or {}
-        if labels.get("herdr.bot") == bot["id"] or labels.get("herdr.bot_owner") == bot["id"]:
-            out.append(full)
+    for label in (f"herdr.bot={bot['id']}", f"herdr.bot_owner={bot['id']}"):
+        for t in json.loads(hc("ls", "--json", "--label", label)).get("terminals", []):
+            addr = t.get("address")
+            if t.get("state") != "live" or not addr or addr in seen:
+                continue
+            seen.add(addr)
+            full = get_terminal(addr) or {}
+            labels = full.get("labels") or {}
+            if labels.get("herdr.bot") == bot["id"] or labels.get("herdr.bot_owner") == bot["id"]:
+                out.append(full)
     return out
 
 
@@ -331,10 +433,9 @@ def close_bot(conn: sqlite3.Connection, bot: dict[str, Any]) -> dict[str, Any]:
 
 
 def _reveal_inspector() -> None:
-    """Keep `herdr-bot open --focus` aligned with clicking a bot in the sidebar."""
+    """Show the Bot command ribbon when focusing a bot space."""
     try:
-        app_do("layout.select", stack="panel-body", child="bot-inspector")
-        app_do("layout.show", id="panel")
+        app_do("layout.show", id="bot-ribbon")
     except CollabError:
         pass
 
@@ -348,7 +449,21 @@ def open_bot(
     if term and agent_running(term):
         remember_session(conn, bot, term)
         if task:
-            hc("send", term["address"], "\n\n".join(x for x in (_rules_notice(conn, bot), task) if x))
+            try:
+                hc_send(
+                    term["address"],
+                    "\n\n".join(x for x in (_rules_notice(conn, bot), task) if x),
+                )
+            except CoreError as exc:
+                if exc.kind == "blocked":
+                    raise CoreError(
+                        f"「{bot['name']}」当前正停在确认弹窗（blocked），暂时无法接收消息；请先切进它的终端确认",
+                        kind="blocked",
+                        returncode=exc.returncode,
+                        hint=exc.hint,
+                        raw=exc.raw,
+                    ) from exc
+                raise
             _mark_rules_seen(conn, bot)
         place = _place(term, created=False)
         if focus:
@@ -381,7 +496,7 @@ def open_bot(
     if term:
         import shlex
 
-        hc("send", term["address"], shlex.join(argv))
+        hc_send(term["address"], shlex.join(argv))
         _accept_home_trust(term["address"])
         _mark_rules_seen(conn, bot)
         _wait_agent(term["address"])
@@ -458,12 +573,23 @@ def answer(conn: sqlite3.Connection, log_id: int, text: str) -> dict[str, Any]:
     entry = extras.log_get(conn, log_id)
     if not entry or entry["state"] != "blocked":
         raise CollabError("这件事已经处理过了")
+    side_term = get_terminal(entry["terminal"])
+    silent = ((side_term or {}).get("labels") or {}).get("herdr.bot_silent") == "1"
     out = follow(conn, entry["terminal"], f"主人的决定：{text.strip()}", owner=entry["bot_id"])
-    bot = db.get_bot(conn, entry["bot_id"])
-    term = find_home_terminal(bot) if bot else None
-    if term and agent_running(term):
-        hc("send", term["address"], f"【知会】主人已直接答复支线「{entry['title']}」：{text.strip()}。不用再转达，等它回报。")
-    return out
+    notified_owner = False
+    if not silent:
+        bot = db.get_bot(conn, entry["bot_id"])
+        term = find_home_terminal(bot) if bot else None
+        if term and agent_running(term):
+            try:
+                hc_send(
+                    term["address"],
+                    f"【知会】主人已直接答复支线「{entry['title']}」：{text.strip()}。不用再转达，等它回报。",
+                )
+                notified_owner = True
+            except CollabError:
+                notified_owner = False
+    return {**out, "notified_owner": notified_owner}
 
 
 def restart(conn: sqlite3.Connection, bot: dict[str, Any]) -> dict[str, Any]:
@@ -579,6 +705,18 @@ def side_task_prompt(
     )
 
 
+def _side_task_name(bot_id: str, title: str) -> str:
+    """Build a valid herdr-core terminal name (`^[a-z0-9][a-z0-9_-]{0,31}$`)."""
+    bot_slug = re.sub(r"[^a-z0-9_-]+", "-", (bot_id or "").lower()).strip("-_")[:12] or "bot"
+    title_slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")[:12]
+    suffix = secrets.token_hex(2)
+    parts = [p for p in (bot_slug, title_slug, suffix) if p]
+    name = "-".join(parts)[:32].rstrip("-_")
+    if not name or not name[0].isalnum():
+        name = f"b-{suffix}"
+    return name
+
+
 def spawn(
     conn: sqlite3.Connection,
     *,
@@ -638,19 +776,39 @@ def spawn(
         "bot_write": "1" if write else "",
         "bot_silent": "" if notify_owner else "1",
     }
-    made = json.loads(
-        hc(
-            "run", "--bg", "--json", "--outlive-parent", "--parent", home["terminal"], "--cwd", folder,
-            *(x for k, v in labels.items() if v for x in ("--label", f"herdr.{k}={v}")),
-            "--", *argv,
-        )
-    )
+    task_name = _side_task_name(bot["id"], title)
+
+    def _build_run_args(name: str | None) -> list[str]:
+        args = ["run", "--bg", "--json", "--outlive-parent", "--parent", home["terminal"], "--cwd", folder]
+        if not notify_owner:
+            args.append("--no-notify")
+        if name:
+            args += ["--name", name]
+        args += [x for k, v in labels.items() if v for x in ("--label", f"herdr.{k}={v}")]
+        args += ["--", *argv]
+        return args
+
+    try:
+        made = json.loads(hc(*_build_run_args(task_name)))
+    except CoreError as exc:
+        if exc.kind == "name_taken":
+            task_name = None
+            made = json.loads(hc(*_build_run_args(None)))
+        else:
+            raise
     addr = made["address"]
+    actual_name = made.get("name") or task_name
     extras.log_add(conn, bot["id"], "task", title, cwd=folder, terminal=addr)
     note = _watch_start(addr)
     _name_tab(addr, title)
-    _wait_agent(addr)
-    return {"title": title, "terminal": addr, "cwd": folder, "write": write, **note}
+    if not note.get("needs_owner") and not note.get("ready"):
+        _wait_agent(addr)
+    out: dict[str, Any] = {"title": title, "terminal": addr, "cwd": folder, "write": write}
+    if actual_name:
+        out["name"] = actual_name
+    if note.get("needs_owner"):
+        out["needs_owner"] = note["needs_owner"]
+    return out
 
 
 def _overlap(a: str, b: str) -> bool:
@@ -660,8 +818,9 @@ def _overlap(a: str, b: str) -> bool:
 
 def side_tasks(owner: str | None = None) -> list[dict[str, Any]]:
     """Live side tasks, of one bot or of all."""
+    ls_args = ["ls", "--json", *(["--label", f"herdr.bot_owner={owner}"] if owner else [])]
     out = []
-    for t in json.loads(hc("ls", "--json")).get("terminals", []):
+    for t in json.loads(hc(*ls_args)).get("terminals", []):
         if t.get("state") != "live":
             continue
         term = get_terminal(t["address"]) or {}
@@ -674,6 +833,7 @@ def side_tasks(owner: str | None = None) -> list[dict[str, Any]]:
             {
                 "title": labels.get("herdr.bot_title") or "支线",
                 "terminal": t["address"],
+                "name": term.get("name") or t.get("name"),
                 "owner": labels["herdr.bot_owner"],
                 "cwd": t.get("cwd") or "",
                 "write": labels.get("herdr.bot_write") == "1",
@@ -685,21 +845,71 @@ def side_tasks(owner: str | None = None) -> list[dict[str, Any]]:
     return out
 
 
-def follow(conn: sqlite3.Connection, ref: str, text: str, owner: str | None = None) -> dict[str, Any]:
-    """More instructions for a side task that is already there."""
+def _pick_side_task(conn: sqlite3.Connection, ref: str, owner: str | None = None) -> dict[str, Any]:
     bot = resolve_bot(conn, owner) if owner else calling_bot(conn, caller())
     tasks = side_tasks(bot["id"] if bot else None)
     key = ref.strip().casefold()
-    pick = [k for k in tasks if key in (k["terminal"].casefold(), k["title"].casefold())]
-    pick = pick or [k for k in tasks if key and key in k["title"].casefold()]
+    pick = [
+        k for k in tasks
+        if key in (k["terminal"].casefold(), (k.get("name") or "").casefold(), k["title"].casefold())
+    ]
+    pick = pick or [
+        k for k in tasks
+        if key and (key in k["title"].casefold() or key in (k.get("name") or "").casefold())
+    ]
     if len(pick) != 1:
         names = "、".join(f"「{k['title']}」({k['terminal']})" for k in tasks) or "没有还开着的支线"
         raise CollabError(f"找不到唯一匹配「{ref}」的支线：{names}。已关闭的请重新 spawn，并写清之前做到哪")
-    task = pick[0]
-    hc("send", task["terminal"], f"【补充要求】{text.strip()}\n\n做完再运行一次 herdr-bot report。")
+    return pick[0]
+
+
+def follow(conn: sqlite3.Connection, ref: str, text: str, owner: str | None = None) -> dict[str, Any]:
+    """More instructions for a side task that is already there."""
+    task = _pick_side_task(conn, ref, owner)
+    try:
+        hc_send(task["terminal"], f"【补充要求】{text.strip()}\n\n做完再运行一次 herdr-bot report。")
+    except CoreError as exc:
+        if exc.kind == "blocked":
+            raise CoreError(
+                f"支线「{task['title']}」正停在权限/确认弹窗（blocked），无法直接发消息；请先切进该终端确认后再试",
+                kind="blocked",
+                returncode=exc.returncode,
+                hint=exc.hint,
+                raw=exc.raw,
+            ) from exc
+        if exc.kind in ("finished", "not_found"):
+            raise CoreError(
+                f"支线「{task['title']}」已退出，无法继续发消息；请重新 spawn",
+                kind=exc.kind,
+                returncode=exc.returncode,
+                hint=exc.hint,
+                raw=exc.raw,
+            ) from exc
+        raise
     set_labels(task["terminal"], bot_state="")
     extras.log_task_state(conn, task["terminal"], "working")
     return {"title": task["title"], "terminal": task["terminal"]}
+
+
+def stop(
+    conn: sqlite3.Connection, ref: str, *, owner: str | None = None, kill: bool = False
+) -> dict[str, Any]:
+    """Interrupt a side task's current turn, or kill and remove it with `kill=True`."""
+    task = _pick_side_task(conn, ref, owner)
+    if kill:
+        hc("kill", task["terminal"])
+        try:
+            hc("rm", task["terminal"])
+        except CollabError:
+            pass
+        extras.log_task_state(conn, task["terminal"], "done", "已手动停止")
+        return {"title": task["title"], "terminal": task["terminal"], "action": "kill"}
+    raw = hc("interrupt", task["terminal"], "--json").strip()
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except ValueError:
+        parsed = {}
+    return {"title": task["title"], "terminal": task["terminal"], "action": "interrupt", "result": parsed}
 
 
 def _app_spaces() -> list[dict[str, Any]]:
@@ -719,16 +929,40 @@ def _name_tab(addr: str, title: str) -> None:
 
 
 def _watch_start(addr: str) -> dict[str, Any]:
-    """Catch the two ways a launch fails quietly: it exits, or it asks for trust."""
+    """Catch launch failure, ready status, or trust/blocked prompts via OSC 7501."""
     for _ in range(12):
         time.sleep(0.5)
         term = get_terminal(addr) or {}
         if term.get("state") == "finished":
-            tail = hc("read", addr, "--lines", "12").strip()
-            raise CollabError(f"支线启动后就退出了：\n{tail}")
-        if (term.get("status") or {}).get("state") == "working":
-            return {}
-        if TRUST_RE.search(hc("read", addr, "--lines", "0")):
+            try:
+                tail = hc("read", addr, "--lines", "12").strip()
+            except CollabError:
+                tail = ""
+            raise CollabError(f"支线启动后就退出了：\n{tail}" if tail else "支线启动后就退出了")
+        status = (term.get("status") or {}).get("state")
+        if status in ("working", "done", "idle"):
+            return {"ready": True}
+        if status == "error":
+            try:
+                tail = hc("read", addr, "--lines", "12").strip()
+            except CollabError:
+                tail = ""
+            raise CollabError(f"支线启动报错：\n{tail}" if tail else "支线启动报错")
+        if status == "blocked":
+            try:
+                screen = hc("read", addr, "--lines", "0")
+            except CollabError:
+                screen = ""
+            if TRUST_RE.search(screen or ""):
+                set_labels(addr, bot_state="trust")
+                return {"needs_owner": "这个目录第一次使用该 agent，需要主人在支线终端里确认信任后才会开始"}
+            set_labels(addr, bot_state="blocked")
+            return {"needs_owner": "支线启动时停在确认弹窗（blocked），需要主人在支线终端里确认"}
+        try:
+            screen = hc("read", addr, "--lines", "0")
+        except CollabError:
+            screen = ""
+        if TRUST_RE.search(screen or ""):
             set_labels(addr, bot_state="trust")
             return {"needs_owner": "这个目录第一次使用该 agent，需要主人在支线终端里确认信任后才会开始"}
     return {}
@@ -744,11 +978,23 @@ def report(
     owner = resolve_bot(conn, labels["herdr.bot_owner"])
     title = labels.get("herdr.bot_title") or "支线"
     state = "卡住了，需要处理" if blocked else "已完成"
+    new_state = "blocked" if blocked else "done"
     silent = labels.get("herdr.bot_silent") == "1"
-    extras.log_task_state(conn, term["address"], "blocked" if blocked else "done", text.strip(), options)
+    extras.log_task_state(conn, term["address"], new_state, text.strip(), options)
+    set_labels(term["address"], bot_state=new_state)
     if not silent:
-        open_bot(conn, owner, task=f"【支线「{title}」{state}】{text.strip()}")
-    set_labels(term["address"], bot_state="blocked" if blocked else "done")
+        try:
+            open_bot(conn, owner, task=f"【支线「{title}」{state}】{text.strip()}")
+        except CollabError as exc:
+            if (isinstance(exc, CoreError) and exc.kind == "blocked") or "blocked" in str(exc):
+                raise CoreError(
+                    f"结论已记录，但派发者「{owner['name']}」当前正停在确认弹窗（blocked），消息暂未送达",
+                    kind="blocked",
+                    returncode=exc.returncode if isinstance(exc, CoreError) else 9,
+                    hint=exc.hint if isinstance(exc, CoreError) else None,
+                    raw=exc.raw if isinstance(exc, CoreError) else str(exc),
+                ) from exc
+            raise
     return {"reported_to": owner["name"], "title": title, "notified": not silent}
 
 
