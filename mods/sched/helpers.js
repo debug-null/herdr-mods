@@ -1,5 +1,5 @@
 // helpers.js — Scheduler 工具函数：路径、时间格式化、Cron 解析说明、状态读写。
-import { appHome, panes, readTextFile, spaces, writeTextFile } from "herdr";
+import { appHome, exec, hc, machines, panes, readTextFile, spaces, writeTextFile } from "herdr";
 
 export const DIR = () => `${appHome()}/sched`;
 export const REFLECT_DIR = () => `${appHome()}/reflections`;
@@ -221,8 +221,90 @@ export async function saveJobsAtomic(mutate) {
 
 export function cloneJobRecord(job) {
   const copy = JSON.parse(JSON.stringify(job));
+  delete copy._machine;
   copy.id = `j${Date.now().toString(36)}`;
   copy.name = `${job.name || job.id} (副本)`;
   copy.enabled = false;
   return copy;
+}
+
+// ---- 多机（方案 B：每台电脑各自跑 engine.py + jobs.json） -------------------
+
+/** 本机 + 已连接的远端电脑，每项 { name: null | "mac-mini", label, online }。 */
+export function machineOptions() {
+  const list = machines() || [];
+  return [
+    { name: null, label: "本机", online: true },
+    ...list
+      .filter((m) => m.name)
+      .map((m) => ({ name: m.name, label: m.name, online: m.layout === "ready" })),
+  ];
+}
+
+export function machineLabel(machine) {
+  return machine || "本机";
+}
+
+/** 读远端 appHome 下的相对路径文件（如 "sched/jobs.json"），读不到返回 null。 */
+export async function readRemoteText(machine, rel) {
+  const r = await exec("sh", ["-c", `cat "$HOME/.config/herdr-app/${rel}" 2>/dev/null`], {
+    on: machine,
+    timeout: 15000,
+  }).catch(() => null);
+  if (!r || r.code !== 0) return null;
+  return r.stdout || "";
+}
+
+/** 在远端执行 herdr-sched 子命令（远端 ~/.local/bin/herdr-sched）。 */
+export async function remoteSched(machine, args) {
+  const r = await exec(
+    "sh",
+    ["-c", '"$HOME/.local/bin/herdr-sched" "$@"', "herdr-sched", ...args],
+    { on: machine, timeout: 30000 },
+  ).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message || e) }));
+  return {
+    ok: r.code === 0,
+    code: r.code,
+    stdout: (r.stdout || "").trim(),
+    stderr: (r.stderr || "").trim(),
+  };
+}
+
+export async function upsertJobRemote(machine, job) {
+  return remoteSched(machine, ["upsert", "--json", JSON.stringify(job)]);
+}
+
+/** 原子取走远端 alerts 文件内容（rename 后再读，避免和引擎追加竞争）。 */
+export async function drainRemoteAlerts(machine) {
+  const r = await exec(
+    "sh",
+    ["-c", 'd="$HOME/.config/herdr-app/sched/alerts"; t="$d.drain.$$"; if mv "$d" "$t" 2>/dev/null; then cat "$t"; rm -f "$t"; fi'],
+    { on: machine, timeout: 15000 },
+  ).catch(() => null);
+  return r && r.code === 0 ? r.stdout || "" : "";
+}
+
+const remoteStartAt = {};
+
+/** 远端 engine 心跳失效时，通过 herdr-core 在远端拉起常驻 sched-engine 终端。 */
+export async function ensureRemoteEngine(machine, alive) {
+  if (!machine || alive) return false;
+  const now = Date.now();
+  if (now - (remoteStartAt[machine] || 0) < 15000) return false;
+  remoteStartAt[machine] = now;
+  const g = await hc(["get", `${machine}/${ENGINE_NAME}`, "--json"]).catch(() => null);
+  if (g && g.code === 0) {
+    try {
+      const t = JSON.parse(g.stdout);
+      if (t.state === "live") return true;
+      if (t.address) await hc(["rm", t.address]).catch(() => null);
+    } catch {}
+  }
+  const r = await hc([
+    "run", "--bg", "--on", machine,
+    "--name", ENGINE_NAME,
+    "--label", "herdr.sched=engine",
+    "--", "sh", "-c", 'cd "$HOME/.config/herdr-app/sched" && exec python3 engine.py',
+  ]).catch(() => null);
+  return Boolean(r && r.code === 0);
 }

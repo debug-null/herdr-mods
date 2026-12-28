@@ -12,7 +12,11 @@
   herdr-sched rm <id>               delete a job
   herdr-sched enable|disable <id>
   herdr-sched run <id>              fire it now (even if disabled)
+  herdr-sched upsert --json JOB     add or replace a full job record (used by the panel)
   herdr-sched status [--json]       engine heartbeat + counts
+
+Every subcommand takes --machine <name> to run against that computer's own
+jobs.json / engine (see `hc machine ls`); without it, this computer's.
 
 Everything is just files under ~/.config/herdr-app/sched/ — see AGENTS.md.
 """
@@ -20,6 +24,7 @@ Everything is just files under ~/.config/herdr-app/sched/ — see AGENTS.md.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -234,6 +239,50 @@ def remove(jid):
     save(data)
 
 
+def upsert(raw):
+    try:
+        job = json.loads(raw)
+    except ValueError as e:
+        sys.exit(f"bad job json: {e}")
+    if not isinstance(job, dict) or not job.get("id"):
+        sys.exit("job json needs an id")
+    data = load()
+    jobs = data["jobs"]
+    idx = next((i for i, j in enumerate(jobs) if j.get("id") == job["id"]), -1)
+    if idx >= 0:
+        jobs[idx] = job
+    else:
+        jobs.append(job)
+    save(data)
+    print(job["id"])
+
+
+def find_hc():
+    """Locate the herdr-core (hc) binary used to forward --machine calls."""
+    for cand in (
+        os.environ.get("HC_BIN"),
+        shutil.which("hc"),
+        os.path.expanduser("~/.local/bin/hc"),
+        os.path.expanduser("~/.local/bin/herdr-core"),
+        os.path.expanduser("~/.local/share/herdr-core/current/Contents/MacOS/herdr-core"),
+    ):
+        if cand and os.path.exists(cand):
+            return cand
+    return "hc"
+
+
+def remote_sched(machine, argv):
+    """Run this CLI on another machine through herdr-core (hc exec --on)."""
+    cmd = [
+        find_hc(), "exec", "--on", machine, "--",
+        "sh", "-c", '"$HOME/.local/bin/herdr-sched" "$@"', "herdr-sched", *argv,
+    ]
+    try:
+        return subprocess.run(cmd).returncode
+    except OSError as e:
+        sys.exit(f"cannot reach machine {machine}: {e}")
+
+
 def status(as_json=False):
     e = state().get("engine", {})
     hb = e.get("heartbeat")
@@ -259,6 +308,17 @@ def status(as_json=False):
 
 
 def main():
+    argv = sys.argv[1:]
+    machine = None
+    if "--machine" in argv:
+        i = argv.index("--machine")
+        if i + 1 >= len(argv):
+            sys.exit("--machine needs a machine name (see `hc machine ls`)")
+        machine = argv[i + 1]
+        del argv[i:i + 2]
+    if machine:
+        sys.exit(remote_sched(machine, argv))
+
     p = argparse.ArgumentParser(prog="herdr-sched")
     sub = p.add_subparsers(dest="op", required=True)
 
@@ -295,13 +355,16 @@ def main():
         s = sub.add_parser(op)
         s.add_argument("id")
 
+    up = sub.add_parser("upsert")
+    up.add_argument("--json", dest="job_json", required=True)
+
     ls_p = sub.add_parser("ls")
     ls_p.add_argument("--json", action="store_true")
 
     st_p = sub.add_parser("status")
     st_p.add_argument("--json", action="store_true")
 
-    a = p.parse_args()
+    a = p.parse_args(argv)
 
     if a.op == "add":
         add(a)
@@ -311,6 +374,8 @@ def main():
         logs(a.id, a.limit, a.json)
     elif a.op == "status":
         status(a.json)
+    elif a.op == "upsert":
+        upsert(a.job_json)
     elif a.op == "rm":
         remove(a.id)
         print("removed")

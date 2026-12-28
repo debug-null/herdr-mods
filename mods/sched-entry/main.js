@@ -5,9 +5,10 @@ import { h_flex } from "gpui-base";
 import {
   appHome,
   checking,
-  focused,
+  exec,
   hc,
   layout,
+  machines,
   nextCommand,
   notify,
   panes,
@@ -21,6 +22,58 @@ import {
   writeTextFile,
   props,
 } from "herdr";
+
+// ---- 多机定时（方案 B：每台电脑各自跑 engine.py + jobs.json） --------------
+
+function machineOptions() {
+  const list = machines() || [];
+  return [
+    { name: null, online: true },
+    ...list.filter((m) => m.name).map((m) => ({ name: m.name, online: m.layout === "ready" })),
+  ];
+}
+
+async function readRemoteText(machine, rel) {
+  const r = await exec("sh", ["-c", `cat "$HOME/.config/herdr-app/${rel}" 2>/dev/null`], {
+    on: machine,
+    timeout: 15000,
+  }).catch(() => null);
+  if (!r || r.code !== 0) return null;
+  return r.stdout || "";
+}
+
+async function drainRemoteAlerts(machine) {
+  const r = await exec(
+    "sh",
+    ["-c", 'd="$HOME/.config/herdr-app/sched/alerts"; t="$d.drain.$$"; if mv "$d" "$t" 2>/dev/null; then cat "$t"; rm -f "$t"; fi'],
+    { on: machine, timeout: 15000 },
+  ).catch(() => null);
+  return r && r.code === 0 ? r.stdout || "" : "";
+}
+
+const remoteStartAt = {};
+
+async function ensureRemoteEngine(machine, alive) {
+  if (!machine || alive) return false;
+  const now = Date.now();
+  if (now - (remoteStartAt[machine] || 0) < 15000) return false;
+  remoteStartAt[machine] = now;
+  const g = await hc(["get", `${machine}/${ENGINE_NAME}`, "--json"]).catch(() => null);
+  if (g && g.code === 0) {
+    try {
+      const t = JSON.parse(g.stdout);
+      if (t.state === "live") return true;
+      if (t.address) await hc(["rm", t.address]).catch(() => null);
+    } catch {}
+  }
+  const r = await hc([
+    "run", "--bg", "--on", machine,
+    "--name", ENGINE_NAME,
+    "--label", "herdr.sched=engine",
+    "--", "sh", "-c", 'cd "$HOME/.config/herdr-app/sched" && exec python3 engine.py',
+  ]).catch(() => null);
+  return Boolean(r && r.code === 0);
+}
 
 const DIR = () => `${appHome()}/sched`;
 const JOBS = () => `${DIR()}/jobs.json`;
@@ -41,6 +94,14 @@ function findNode(node, id) {
 
 const sidebarWidth = () => findNode(layout(), "sidebar")?.size?.px ?? Infinity;
 const narrow = () => sidebarWidth() < 210;
+
+function schedTarget() {
+  const pane = panes().find((p) => p.mod === "sched");
+  if (!pane) return null;
+  const owner = spaces().find((s) => (s.tabs || []).some((t) => t.id === pane.tab));
+  const tab = owner?.tabs?.find((t) => t.id === pane.tab);
+  return { pane, owner, shown: Boolean(owner?.active && tab?.active) };
+}
 
 export default class SchedEntry extends View {
   init(_p, cx) {
@@ -68,32 +129,56 @@ export default class SchedEntry extends View {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const [jobsRaw, stateRaw] = await Promise.all([
-          readTextFile(JOBS()).catch(() => null),
-          readTextFile(STATE()).catch(() => null),
-        ]);
+        const opts = machineOptions();
+        const reads = await Promise.all(
+          opts.map(async (m) => {
+            if (!m.name) {
+              const [jobsRaw, stateRaw] = await Promise.all([
+                readTextFile(JOBS()).catch(() => null),
+                readTextFile(STATE()).catch(() => null),
+              ]);
+              return { machine: null, online: true, jobsRaw, stateRaw };
+            }
+            if (!m.online) return { machine: m.name, online: false, jobsRaw: null, stateRaw: null };
+            const [jobsRaw, stateRaw] = await Promise.all([
+              readRemoteText(m.name, "sched/jobs.json"),
+              readRemoteText(m.name, "sched/state.json"),
+            ]);
+            return { machine: m.name, online: true, jobsRaw, stateRaw };
+          })
+        );
+
         let alive = false;
         let runningCount = 0;
         let errorCount = 0;
         let enabledCount = 0;
         let totalCount = 0;
-        let st = {};
-        try {
-          st = JSON.parse(stateRaw || "{}");
-          const hb = st?.engine?.heartbeat;
-          alive = hb ? Date.now() / 1000 - hb < 22 : false;
-          runningCount = Array.isArray(st?.engine?.running) ? st.engine.running.length : 0;
-        } catch {}
-        try {
-          const jobs = JSON.parse(jobsRaw || "{}").jobs || [];
-          totalCount = jobs.length;
-          for (const j of jobs) {
-            if (j.enabled !== false) enabledCount++;
-            if (st?.jobs?.[j.id]?.last_status === "err" && j.enabled !== false) errorCount++;
-          }
-        } catch {}
+        for (const r of reads) {
+          let srcSt = {};
+          try {
+            srcSt = JSON.parse(r.stateRaw || "{}");
+          } catch {}
+          const hb = srcSt?.engine?.heartbeat;
+          const srcAlive = hb ? Date.now() / 1000 - hb < 22 : false;
+          if (!r.machine) alive = srcAlive;
+          if (Array.isArray(srcSt?.engine?.running)) runningCount += srcSt.engine.running.length;
+          try {
+            const jobs = JSON.parse(r.jobsRaw || "{}").jobs || [];
+            totalCount += jobs.length;
+            for (const j of jobs) {
+              if (j.enabled !== false) enabledCount++;
+              if (srcSt?.jobs?.[j.id]?.last_status === "err" && j.enabled !== false) errorCount++;
+            }
+          } catch {}
+          if (r.machine && r.online && !srcAlive) ensureRemoteEngine(r.machine, false);
+        }
 
         await this.drainAlerts();
+        for (const r of reads) {
+          if (!r.machine || !r.online) continue;
+          const raw = await drainRemoteAlerts(r.machine);
+          if (raw) this.consumeAlerts(raw);
+        }
 
         // 心跳失联时每 15s 最多探测并拉起一次引擎，避免频繁调用 hc
         const now = Date.now();
@@ -131,6 +216,10 @@ export default class SchedEntry extends View {
       .then(() => true)
       .catch(() => false);
     if (!cleared) return;
+    this.consumeAlerts(raw);
+  }
+
+  consumeAlerts(raw) {
     const pushed = [];
     for (const line of raw.split("\n").filter(Boolean)) {
       try {
@@ -196,22 +285,25 @@ export default class SchedEntry extends View {
   }
 
   open() {
-    const allPanes = panes();
-    const pane = allPanes.find((p) => p.mod === "sched");
-    if (pane) {
-      const owner = spaces().find((s) => (s.tabs || []).some((t) => t.id === pane.tab));
-      if (owner && !owner.active) run("space.select", { id: owner.id });
-      run("tab.select", { id: pane.tab });
+    const target = schedTarget();
+    if (target) {
+      if (target.owner && !target.owner.active) run("space.select", { id: target.owner.id });
+      run("tab.select", { id: target.pane.tab });
     } else {
       run("tab.new", { name: "Scheduler", mod: "sched" });
     }
   }
 
+  toggle() {
+    const target = schedTarget();
+    if (target?.shown) run("pane.close", { pane: target.pane.pane });
+    else this.open();
+  }
+
   render() {
     const t = theme();
     const collapsed = narrow();
-    const activeTabId = focused()?.tab;
-    const active = panes().some((p) => p.mod === "sched" && p.tab === activeTabId);
+    const active = Boolean(schedTarget()?.shown);
     const dotColor = !this.alive
       ? t.dim
       : this.runningCount > 0
@@ -246,7 +338,7 @@ export default class SchedEntry extends View {
           .tooltip(!this.alive ? "定时任务：引擎没在运行" : this.runningCount > 0 ? `定时任务：${this.runningCount} 个在跑` : this.errorCount > 0 ? `定时任务：${this.errorCount} 个出错` : `定时任务：${this.enabledCount} 个  ⌘⇧J`)
           .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
           .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .on_click(() => this.open())
+          .on_click(() => this.toggle())
           .child(svg(ICON("clock")).size(15))
           .when(Boolean((!this.alive || this.errorCount > 0 ? t.blocked : this.runningCount > 0 ? t.working : null)), (el) => el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg((!this.alive || this.errorCount > 0 ? t.blocked : this.runningCount > 0 ? t.working : null)))),
       );
@@ -282,7 +374,7 @@ export default class SchedEntry extends View {
               .text_color(t.muted)
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
           )
-          .on_click(() => this.open())
+          .on_click(() => this.toggle())
           .child(leadIcon)
           .when(!collapsed, (el) =>
             el.children([

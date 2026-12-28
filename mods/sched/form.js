@@ -17,8 +17,11 @@ import {
   activeCwd,
   describeCron,
   fmtLocalAt,
+  machineOptions,
+  remoteSched,
   saveJobsAtomic,
   tilde,
+  upsertJobRemote,
 } from "./helpers.js";
 
 const EVERY_PRESETS = [
@@ -79,6 +82,7 @@ export function initForm(view, formProps, cx) {
   const a = src.action || {};
 
   view.editing = job;
+  view.f_machine = job?._machine ?? null;
   view.sk = s.cron ? "cron" : s.at ? "at" : "every";
   view.ak = a.type === "prompt" ? "prompt" : a.type === "spawn" ? "spawn" : "exec";
   view.formErr = null;
@@ -308,27 +312,48 @@ export function submitForm(view, cx) {
   view.saving = true;
   cx.notify();
 
+  const targetMachine = view.f_machine ?? null;
+  const prevMachine = view.editing?._machine ?? null;
   const id = view.editing?.id || `j${Date.now().toString(36)}`;
   cx.spawn(async (cx) => {
-    const res = await saveJobsAtomic((jobs) => {
-      const rec = {
-        id,
-        name: name || id,
-        enabled: view.editing ? view.editing.enabled !== false : true,
-        schedule,
-        action,
-      };
-      if (timeoutSec != null) rec.timeout_sec = timeoutSec;
-      if (view.f_notify !== "off") rec.notify = view.f_notify;
-      const idx = jobs.findIndex((x) => x.id === id);
-      if (idx >= 0) jobs[idx] = rec;
-      else jobs.push(rec);
-    });
+    const rec = {
+      id,
+      name: name || id,
+      enabled: view.editing ? view.editing.enabled !== false : true,
+      schedule,
+      action,
+    };
+    if (timeoutSec != null) rec.timeout_sec = timeoutSec;
+    if (view.f_notify !== "off") rec.notify = view.f_notify;
+
+    let res;
+    if (targetMachine) {
+      res = await upsertJobRemote(targetMachine, rec);
+      if (res.ok && view.editing && prevMachine !== targetMachine) {
+        if (prevMachine) await remoteSched(prevMachine, ["rm", id]);
+        else {
+          await saveJobsAtomic((jobs) => {
+            const i = jobs.findIndex((x) => x.id === id);
+            if (i >= 0) jobs.splice(i, 1);
+          });
+        }
+      }
+    } else {
+      res = await saveJobsAtomic((jobs) => {
+        const idx = jobs.findIndex((x) => x.id === id);
+        if (idx >= 0) jobs[idx] = rec;
+        else jobs.push(rec);
+      });
+      if (res.ok && view.editing && prevMachine) await remoteSched(prevMachine, ["rm", id]);
+    }
     view.saving = false;
     if (res.ok) {
       closeOverlay(props().overlay);
     } else {
-      view.formErr = "保存失败：jobs.json 写入冲突，请重试";
+      const detail = (res.stderr || res.stdout || "").slice(0, 120);
+      view.formErr = targetMachine
+        ? `保存失败（${targetMachine}）：${detail || "无法写入该电脑"}`
+        : "保存失败：jobs.json 写入冲突，请重试";
       notify({ title: "Scheduler", body: view.formErr, level: "error" });
       cx.notify();
     }
@@ -772,6 +797,51 @@ export function renderForm(view, t) {
             .gap(13)
             // 任务名称
             .child(v_flex().flex_none().child(fieldInput("任务名称", view.f_name, "name", view, t)))
+        // 执行电脑（方案 B：每台电脑各自跑自己的调度引擎）
+        .child(
+          v_flex()
+            .flex_none()
+            .gap(7)
+            .child(div().text_size(11.5).font_medium().text_color(t.muted).child("执行电脑"))
+            .child(
+              h_flex()
+                .gap(6)
+                .flex_wrap()
+                .children(
+                  machineOptions().map((m) => {
+                    const active = (view.f_machine ?? null) === m.name;
+                    return h_flex()
+                      .id(`fmach-${m.name || "local"}`)
+                      .h(28)
+                      .px(10)
+                      .gap(6)
+                      .items_center()
+                      .rounded(7)
+                      .cursor_pointer()
+                      .border_1()
+                      .border_color(active ? t.accent : t.border)
+                      .bg(active ? t.selected : t.surface)
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => {
+                        view.f_machine = m.name;
+                        view.formErr = null;
+                        cx.notify();
+                      })
+                      .child(div().size(6).rounded_full().bg(m.online ? t.done : t.dim))
+                      .child(div().text_size(11.5).text_color(active ? t.foreground : t.muted).child(m.label))
+                      .when(!m.online, (el) => el.child(div().text_size(10).text_color(t.dim).child("离线")));
+                  })
+                )
+            )
+            .when((view.f_machine ?? null) !== null, (el) =>
+              el.child(
+                div()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .child(`任务保存到 ${view.f_machine}，由那台电脑自己的后台引擎执行（本机关机也照常跑）；命令和目录都在那台电脑上`)
+              )
+            )
+        )
         // 频率区块
         .child(
           v_flex()

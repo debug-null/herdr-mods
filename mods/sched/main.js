@@ -34,14 +34,20 @@ import {
   activeCwd,
   ago,
   cloneJobRecord,
+  ensureRemoteEngine,
   extractMdPath,
   fmtDur,
   fmtTime,
+  machineLabel,
+  machineOptions,
+  readRemoteText,
+  remoteSched,
   saveJobsAtomic,
   schedRawTip,
   schedText,
   tilde,
   until,
+  upsertJobRemote,
 } from "./helpers.js";
 import { initForm, renderForm } from "./form.js";
 import { initGuide, renderGuideDialog } from "./guide.js";
@@ -72,6 +78,7 @@ export default class Sched extends View {
     if (this.isLogs) {
       this.logLines = [];
       this.logLoading = false;
+      this.logMachine = myProps.machine || null;
       if (!checking()) this.loadLogs(cx);
       return;
     }
@@ -80,6 +87,7 @@ export default class Sched extends View {
     this.stateRaw = null;
     this.jobs = [];
     this.st = {};
+    this.bySource = {};
     this.engine = { alive: false };
     this.err = null;
     this.busy = false;
@@ -91,6 +99,7 @@ export default class Sched extends View {
     this.selectedRun = {}; // jobId -> history index
     this.confirmDel = null; // { id, until }
     this.pendingRun = {}; // jobId -> ts
+    this.copiedKey = null; // 最近一次点了「复制输出」的 job key
     this.defaultAgent = "claude";
     this.latestReflection = null; // { name, label, file }
 
@@ -170,8 +179,10 @@ export default class Sched extends View {
     this.logLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const raw = await readTextFile(LOGFILE()).catch(() => "");
-        const lines = (raw || "").split("\n").filter(Boolean);
+        const raw = this.logMachine
+          ? (await readRemoteText(this.logMachine, "sched/engine.log")) || ""
+          : (await readTextFile(LOGFILE()).catch(() => "")) || "";
+        const lines = raw.split("\n").filter(Boolean);
         this.logLines = lines.slice(-80);
       } finally {
         this.logLoading = false;
@@ -201,8 +212,12 @@ export default class Sched extends View {
               .items_center()
               .children([
                 svg(ICON("file-text")).size(15).text_color(t.accent),
-                div().font_semibold().text_size(14).text_color(t.foreground).child("引擎日志"),
-                div().text_size(11).text_color(t.dim).child(tilde(LOGFILE())),
+                div().font_semibold().text_size(14).text_color(t.foreground).child(
+                  this.logMachine ? `${this.logMachine} 引擎日志` : "引擎日志"
+                ),
+                div().text_size(11).text_color(t.dim).child(
+                  this.logMachine ? "~/.config/herdr-app/sched/engine.log" : tilde(LOGFILE())
+                ),
               ]),
             h_flex()
               .gap(6)
@@ -276,6 +291,18 @@ export default class Sched extends View {
 
   // ---- data & engine control ----------------------------------------------
 
+  uiKey(job) {
+    return `${job?._machine || "local"}__${job?.id || ""}`;
+  }
+
+  srcOf(job) {
+    return this.bySource[job?._machine || ""] || {};
+  }
+
+  jobState(job) {
+    return this.srcOf(job)?.st?.jobs?.[job?.id];
+  }
+
   refresh(cx) {
     if (this.busy) return;
     const now = Date.now();
@@ -289,51 +316,93 @@ export default class Sched extends View {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const [jobsRaw, stateRaw] = await Promise.all([
-          readTextFile(JOBS()).catch(() => null),
-          readTextFile(STATE()).catch(() => null),
-        ]);
-        let st = {};
-        try {
-          st = JSON.parse(stateRaw || "{}");
-        } catch {
-          st = {};
-        }
-        const hb = st?.engine?.heartbeat;
-        let alive = hb ? Date.now() / 1000 - hb < 22 : false;
-        if (!alive) {
-          const eng = await this.probeEngine();
-          alive = eng.alive;
+        const opts = machineOptions();
+        const reads = await Promise.all(
+          opts.map(async (m) => {
+            if (!m.name) {
+              const [jobsRaw, stateRaw] = await Promise.all([
+                readTextFile(JOBS()).catch(() => null),
+                readTextFile(STATE()).catch(() => null),
+              ]);
+              return { machine: null, online: true, jobsRaw, stateRaw };
+            }
+            if (!m.online) return { machine: m.name, online: false, jobsRaw: null, stateRaw: null };
+            const [jobsRaw, stateRaw] = await Promise.all([
+              readRemoteText(m.name, "sched/jobs.json"),
+              readRemoteText(m.name, "sched/state.json"),
+            ]);
+            return { machine: m.name, online: true, jobsRaw, stateRaw };
+          })
+        );
+
+        const nextBySource = {};
+        const nextJobs = [];
+        let err = null;
+        let changed = false;
+        for (const r of reads) {
+          const key = r.machine || "";
+          const prev = this.bySource[key] || {};
+          let st = {};
+          try {
+            st = JSON.parse(r.stateRaw || "{}");
+          } catch {
+            st = {};
+          }
+          const hb = st?.engine?.heartbeat;
+          let alive = hb ? Date.now() / 1000 - hb < 22 : false;
+          if (!r.machine && !alive) {
+            const eng = await this.probeEngine();
+            alive = eng.alive;
+          }
+          if (
+            r.jobsRaw !== prev.jobsRaw ||
+            r.stateRaw !== prev.stateRaw ||
+            alive !== prev.alive ||
+            r.online !== prev.online
+          ) {
+            changed = true;
+          }
+          let jobs = [];
+          try {
+            jobs = JSON.parse(r.jobsRaw || "{}").jobs || [];
+          } catch (e) {
+            if (!err) err = `${r.machine ? `${r.machine} ` : ""}jobs.json 解析失败: ${e.message}`;
+          }
+          for (const j of jobs) nextJobs.push({ ...j, _machine: r.machine || null });
+          nextBySource[key] = {
+            machine: r.machine || null,
+            online: r.online,
+            jobsRaw: r.jobsRaw,
+            stateRaw: r.stateRaw,
+            st,
+            alive,
+          };
+          if (r.machine && r.online && !alive) ensureRemoteEngine(r.machine, false);
         }
 
-        const changed =
-          jobsRaw !== this.jobsRaw ||
-          stateRaw !== this.stateRaw ||
-          alive !== this.engine.alive;
-
-        this.jobsRaw = jobsRaw;
-        this.stateRaw = stateRaw;
-        this.st = st;
-        this.engine = { alive };
-        try {
-          this.jobs = JSON.parse(jobsRaw || "{}").jobs || [];
-          this.err = null;
-        } catch (e) {
-          this.err = `jobs.json 解析失败: ${e.message}`;
-        }
+        const local = nextBySource[""] || { st: {}, alive: false };
+        if (local.alive !== this.engine.alive) changed = true;
+        this.bySource = nextBySource;
+        this.jobsRaw = local.jobsRaw ?? null;
+        this.stateRaw = local.stateRaw ?? null;
+        this.st = local.st || {};
+        this.engine = { alive: Boolean(local.alive) };
+        this.jobs = nextJobs;
+        this.err = err;
 
         for (const j of this.jobs) {
-          const js = st?.jobs?.[j.id];
+          const key = this.uiKey(j);
+          const js = this.jobState(j);
           if (
             js?.running ||
-            (js?.last_run && this.pendingRun[j.id] && js.last_run * 1000 > this.pendingRun[j.id])
+            (js?.last_run && this.pendingRun[key] && js.last_run * 1000 > this.pendingRun[key])
           ) {
-            delete this.pendingRun[j.id];
+            delete this.pendingRun[key];
           }
         }
 
-        if (!alive && !this.restarting) this.startEngine(cx);
-        if (changed || !alive) cx.notify();
+        if (!local.alive && !this.restarting) this.startEngine(cx);
+        if (changed || !local.alive) cx.notify();
       } finally {
         this.busy = false;
       }
@@ -417,11 +486,26 @@ export default class Sched extends View {
 
   toggle(job, cx) {
     cx.spawn(async (cx) => {
-      const res = await saveJobsAtomic((jobs) => {
-        const j = jobs.find((x) => x.id === job.id);
-        if (j) j.enabled = j.enabled === false;
-      });
-      if (!res.ok) notify({ title: "Scheduler", body: "保存失败，请重试", level: "error" });
+      let ok = false;
+      let detail = "";
+      if (job._machine) {
+        const r = await remoteSched(job._machine, [job.enabled === false ? "enable" : "disable", job.id]);
+        ok = r.ok;
+        detail = r.stderr || r.stdout;
+      } else {
+        const res = await saveJobsAtomic((jobs) => {
+          const j = jobs.find((x) => x.id === job.id);
+          if (j) j.enabled = j.enabled === false;
+        });
+        ok = res.ok;
+      }
+      if (!ok) {
+        notify({
+          title: "Scheduler",
+          body: `保存失败${detail ? `：${detail.slice(0, 120)}` : "，请重试"}`,
+          level: "error",
+        });
+      }
       this.refresh(cx);
     });
   }
@@ -429,13 +513,24 @@ export default class Sched extends View {
   duplicate(job, cx) {
     cx.spawn(async (cx) => {
       const copy = cloneJobRecord(job);
-      const res = await saveJobsAtomic((jobs) => {
-        const idx = jobs.findIndex((x) => x.id === job.id);
-        if (idx >= 0) jobs.splice(idx + 1, 0, copy);
-        else jobs.push(copy);
-      });
-      if (res.ok) {
+      let ok = false;
+      let detail = "";
+      if (job._machine) {
+        const r = await upsertJobRemote(job._machine, copy);
+        ok = r.ok;
+        detail = r.stderr || r.stdout;
+      } else {
+        const res = await saveJobsAtomic((jobs) => {
+          const idx = jobs.findIndex((x) => x.id === job.id);
+          if (idx >= 0) jobs.splice(idx + 1, 0, copy);
+          else jobs.push(copy);
+        });
+        ok = res.ok;
+      }
+      if (ok) {
         notify({ title: "Scheduler", body: `已复制为「${copy.name}」（默认暂停）`, level: "info", timeout: 2400 });
+      } else if (detail) {
+        notify({ title: "Scheduler", body: `复制失败：${detail.slice(0, 120)}`, level: "error" });
       }
       this.refresh(cx);
     });
@@ -444,26 +539,55 @@ export default class Sched extends View {
   remove(job, cx) {
     cx.spawn(async (cx) => {
       this.confirmDel = null;
-      this.expanded.delete(job.id);
-      const res = await saveJobsAtomic((jobs) => {
-        const i = jobs.findIndex((x) => x.id === job.id);
-        if (i >= 0) jobs.splice(i, 1);
-      });
-      if (!res.ok) notify({ title: "Scheduler", body: "删除失败，请重试", level: "error" });
+      this.expanded.delete(this.uiKey(job));
+      let ok = false;
+      let detail = "";
+      if (job._machine) {
+        const r = await remoteSched(job._machine, ["rm", job.id]);
+        ok = r.ok;
+        detail = r.stderr || r.stdout;
+      } else {
+        const res = await saveJobsAtomic((jobs) => {
+          const i = jobs.findIndex((x) => x.id === job.id);
+          if (i >= 0) jobs.splice(i, 1);
+        });
+        ok = res.ok;
+      }
+      if (!ok) {
+        notify({
+          title: "Scheduler",
+          body: `删除失败${detail ? `：${detail.slice(0, 120)}` : "，请重试"}`,
+          level: "error",
+        });
+      }
       this.refresh(cx);
     });
   }
 
   runNow(job, cx) {
-    this.pendingRun[job.id] = Date.now();
+    const key = this.uiKey(job);
+    this.pendingRun[key] = Date.now();
     cx.notify();
     cx.spawn(async (cx) => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const old = await readTextFile(RUNNOW()).catch(() => null);
-        const ok = await writeTextFile(RUNNOW(), (old || "") + job.id + "\n", old)
-          .then(() => true)
-          .catch(() => false);
-        if (ok) break;
+      if (job._machine) {
+        const r = await remoteSched(job._machine, ["run", job.id]);
+        if (!r.ok) {
+          delete this.pendingRun[key];
+          notify({
+            title: "Scheduler",
+            body: `触发失败（${job._machine}）：${(r.stderr || r.stdout || "未知错误").slice(0, 120)}`,
+            level: "error",
+          });
+          cx.notify();
+        }
+      } else {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const old = await readTextFile(RUNNOW()).catch(() => null);
+          const ok = await writeTextFile(RUNNOW(), (old || "") + job.id + "\n", old)
+            .then(() => true)
+            .catch(() => false);
+          if (ok) break;
+        }
       }
       cx.timer.after(800, (cx) => this.refresh(cx));
     });
@@ -479,10 +603,10 @@ export default class Sched extends View {
     });
   }
 
-  openLogs() {
+  openLogs(machine = null) {
     openOverlay({
       mod: "sched",
-      props: { logs: true },
+      props: { logs: true, machine: machine || null },
       kind: "dialog",
       width: 600,
       height: 460,
@@ -572,6 +696,39 @@ export default class Sched extends View {
       ]);
   }
 
+  machinePills(t) {
+    const remotes = machineOptions().filter((m) => m.name);
+    if (!remotes.length) return [];
+    return remotes.map((m) => {
+      const src = this.bySource[m.name] || {};
+      const alive = Boolean(src.alive);
+      const dot = !m.online ? t.dim : alive ? t.done : t.blocked;
+      const tip = !m.online
+        ? `${m.name} · 未连接`
+        : alive
+        ? `${m.name} · 调度引擎在线 · 点击查看该机引擎日志`
+        : `${m.name} · 调度引擎离线（会自动尝试拉起）· 点击查看日志`;
+      return h_flex()
+        .id(`machine-pill-${m.name}`)
+        .h(24)
+        .px(9)
+        .gap(6)
+        .items_center()
+        .rounded_full()
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .cursor_pointer()
+        .tooltip(tip)
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => this.openLogs(m.name))
+        .children([
+          div().size(6).rounded_full().bg(dot),
+          div().text_size(11.5).text_color(t.muted).child(m.name),
+        ]);
+    });
+  }
+
   newJobButton(t, id) {
     return h_flex()
       .id(id)
@@ -630,7 +787,7 @@ export default class Sched extends View {
     let todayRuns = 0;
     let nextDue = null;
     for (const j of this.jobs) {
-      const js = this.st?.jobs?.[j.id];
+      const js = this.jobState(j);
       if (!js) continue;
       for (const h of js.history || []) {
         if ((h.ts || 0) >= todaySec) todayRuns++;
@@ -638,6 +795,10 @@ export default class Sched extends View {
       if (j.enabled !== false && js.next_run && (!nextDue || js.next_run < nextDue.ts)) {
         nextDue = { ts: js.next_run, name: j.name || j.id };
       }
+    }
+    let runningCount = 0;
+    for (const src of Object.values(this.bySource)) {
+      runningCount += (src?.st?.engine?.running || []).length;
     }
 
     const card = (id, label, value, sub, accentColor, onClick = null) =>
@@ -682,9 +843,9 @@ export default class Sched extends View {
           "kpi-runs",
           "今日执行",
           `${todayRuns} 次`,
-          this.st?.engine?.running?.length
-            ? `${this.st.engine.running.length} 个任务正在执行`
-            : "后台常驻引擎自动调度",
+          runningCount > 0
+            ? `${runningCount} 个任务正在执行`
+            : "各机后台引擎自动调度",
           todayRuns > 0 ? t.accent : t.foreground
         ),
         card(
@@ -744,16 +905,38 @@ export default class Sched extends View {
 
   // ---- job card -----------------------------------------------------------
 
+  copyOutput(key, current, cx) {
+    const text = current?.msg || "";
+    if (!text) return;
+    cx.write_to_clipboard(text);
+    this.copiedKey = `out:${key}`;
+    notify({
+      title: "已复制执行输出",
+      body: `共 ${text.length} 字符`,
+      level: "success",
+      timeout: 1600,
+    });
+    cx.notify();
+    cx.timer.after(1600, (cx) => {
+      if (this.copiedKey === `out:${key}`) {
+        this.copiedKey = null;
+        cx.notify();
+      }
+    });
+  }
+
   jobDetails(job, jstate, t) {
     const mono = settings().font_family || "JetBrains Mono";
+    const key = this.uiKey(job);
     const hist = Array.isArray(jstate?.history) ? jstate.history : [];
-    const selIdx = Math.min(this.selectedRun[job.id] ?? 0, Math.max(0, hist.length - 1));
+    const selIdx = Math.min(this.selectedRun[key] ?? 0, Math.max(0, hist.length - 1));
     const current = hist[selIdx] || null;
     const a = job.action || {};
     const mdFile = extractMdPath(current?.msg, home());
 
     const metaBits = [
       `ID: ${job.id}`,
+      `电脑: ${machineLabel(job._machine)}`,
       ...(job.schedule?.cron ? [`Cron: ${job.schedule.cron}`] : []),
       `累计执行 ${jstate?.run_count || 0} 次`,
       ...(a.type === "exec" && a.cwd ? [`目录: ${tilde(a.cwd)}`] : []),
@@ -775,7 +958,7 @@ export default class Sched extends View {
           .overflow_x_scroll()
           .children(
             metaBits.map((bit, i) =>
-              div().id(`meta-${job.id}-${i}`).flex_none().text_size(11).text_color(t.dim).child(bit)
+              div().id(`meta-${key}-${i}`).flex_none().text_size(11).text_color(t.dim).child(bit)
             )
           )
       )
@@ -825,10 +1008,34 @@ export default class Sched extends View {
                         )
                     )
                   )
+                  .when(Boolean(current?.msg), (el) =>
+                    el.child(
+                      h_flex()
+                        .id(`copy-out-${key}`)
+                        .h(22)
+                        .px(8)
+                        .gap(4)
+                        .items_center()
+                        .rounded(5)
+                        .bg(this.copiedKey === `out:${key}` ? t.selected : t.raised)
+                        .border_1()
+                        .border_color(this.copiedKey === `out:${key}` ? t.accent : t.border)
+                        .text_size(11)
+                        .text_color(this.copiedKey === `out:${key}` ? t.foreground : t.muted)
+                        .cursor_pointer()
+                        .tooltip("复制这次执行的完整输出")
+                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        .on_click((_e, cx) => this.copyOutput(key, current, cx))
+                        .children([
+                          svg(ICON(this.copiedKey === `out:${key}` ? "check" : "copy")).size(11),
+                          this.copiedKey === `out:${key}` ? "已复制" : "复制输出",
+                        ])
+                    )
+                  )
                   .when(Boolean(mdFile), (el) =>
                     el.child(
                       h_flex()
-                        .id(`open-md-${job.id}`)
+                        .id(`open-md-${key}`)
                         .h(22)
                         .px(8)
                         .gap(4)
@@ -862,7 +1069,7 @@ export default class Sched extends View {
                         ? t.blocked
                         : t.idle;
                     return h_flex()
-                      .id(`run-${job.id}-${idx}`)
+                      .id(`run-${key}-${idx}`)
                       .flex_none()
                       .h(22)
                       .px(8)
@@ -874,7 +1081,7 @@ export default class Sched extends View {
                       .when(active, (e) => e.bg(t.selected).border_color(t.accent).text_color(t.foreground))
                       .when(!active, (e) => e.bg(t.raised).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover)))
                       .on_click((_e, cx) => {
-                        this.selectedRun[job.id] = idx;
+                        this.selectedRun[key] = idx;
                         cx.notify();
                       })
                       .children([
@@ -884,29 +1091,43 @@ export default class Sched extends View {
                   })
                 ),
               div()
-                .p(10)
-                .max_h(170)
+                .id(`out-${key}`)
+                .w_full()
+                .h(Math.min(170, Math.max(44, ((current?.msg || "").split("\n").length + 1) * 16 + 22)))
                 .rounded(7)
                 .bg(t.background)
                 .border_1()
                 .border_color(current?.status === "err" ? t.blocked : t.border)
                 .overflow_y_scrollbar()
-                .font_family(mono)
-                .text_size(11.5)
-                .whitespace_normal()
-                .text_color(current?.status === "err" ? t.blocked : current?.msg ? t.foreground : t.dim)
-                .child(current?.msg || "（无标准输出）"),
+                .mode("always")
+                .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+                .child(
+                  v_flex()
+                    .w_full()
+                    .flex_none()
+                    .p(10)
+                    .child(
+                      div()
+                        .w_full()
+                        .font_family(mono)
+                        .text_size(11.5)
+                        .whitespace_normal()
+                        .text_color(current?.status === "err" ? t.blocked : current?.msg ? t.foreground : t.dim)
+                        .child(current?.msg || "（无标准输出）")
+                    )
+                ),
             ])
           )
       );
   }
 
   jobCard(job, jstate, t) {
+    const key = this.uiKey(job);
     const enabled = job.enabled !== false;
     const status = jstate?.last_status;
-    const isRunning = Boolean(jstate?.running || this.pendingRun[job.id]);
-    const isExpanded = this.expanded.has(job.id);
-    const confirming = this.confirmDel?.id === job.id;
+    const isRunning = Boolean(jstate?.running || this.pendingRun[key]);
+    const isExpanded = this.expanded.has(key);
+    const confirming = this.confirmDel?.key === key;
     const meta = actionMeta(job.action);
     const doneOnce = Boolean(jstate?.done && job.schedule?.at);
 
@@ -931,13 +1152,13 @@ export default class Sched extends View {
       : until(jstate?.next_run);
 
     const toggleExpand = (_e, cx) => {
-      if (this.expanded.has(job.id)) this.expanded.delete(job.id);
-      else this.expanded.add(job.id);
+      if (this.expanded.has(key)) this.expanded.delete(key);
+      else this.expanded.add(key);
       cx.notify();
     };
 
     return h_flex()
-      .id(`job-${job.id}`)
+      .id(`job-${key}`)
       .flex_none()
       .rounded(11)
       .bg(t.surface)
@@ -962,7 +1183,7 @@ export default class Sched extends View {
               .children([
                 // Switch
                 h_flex()
-                  .id(`tg-${job.id}`)
+                  .id(`tg-${key}`)
                   .w(30)
                   .h(17)
                   .flex_none()
@@ -982,7 +1203,7 @@ export default class Sched extends View {
                 this.actionBadge(meta, enabled, t),
                 // 任务标题与摘要（点击展开/折叠）
                 v_flex()
-                  .id(`job-body-${job.id}`)
+                  .id(`job-body-${key}`)
                   .flex_1()
                   .min_w(0)
                   .gap(4)
@@ -999,8 +1220,28 @@ export default class Sched extends View {
                           .text_size(13.5)
                           .text_color(enabled ? t.foreground : t.muted)
                           .child(job.name || job.id),
+                        ...(job._machine
+                          ? [
+                              div()
+                                .id(`mach-${key}`)
+                                .px(6)
+                                .h(19)
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .rounded(5)
+                                .bg(t.raised)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(10.5)
+                                .font_medium()
+                                .text_color(t.accent)
+                                .tooltip(`在这台电脑上执行：${job._machine}`)
+                                .child(job._machine),
+                            ]
+                          : []),
                         div()
-                          .id(`sch-${job.id}`)
+                          .id(`sch-${key}`)
                           .px(7)
                           .h(19)
                           .flex()
@@ -1016,7 +1257,7 @@ export default class Sched extends View {
                         ...(job.notify
                           ? [
                               div()
-                                .id(`nt-icon-${job.id}`)
+                                .id(`nt-icon-${key}`)
                                 .flex()
                                 .flex_none()
                                 .items_center()
@@ -1096,7 +1337,7 @@ export default class Sched extends View {
                   .items_center()
                   .children([
                     this.iconBtn(
-                      `run-${job.id}`,
+                      `run-${key}`,
                       isRunning ? "spinner" : "play",
                       isRunning ? "任务执行中" : "立即执行一次",
                       (_e, cx) => {
@@ -1105,11 +1346,11 @@ export default class Sched extends View {
                       t,
                       { spinning: isRunning, subtle: !isRunning }
                     ),
-                    this.iconBtn(`edit-${job.id}`, "edit", "编辑任务", () => this.openForm(job), t, { subtle: true }),
-                    this.iconBtn(`dup-${job.id}`, "copy", "复制任务", (_e, cx) => this.duplicate(job, cx), t, { subtle: true }),
+                    this.iconBtn(`edit-${key}`, "edit", "编辑任务", () => this.openForm(job), t, { subtle: true }),
+                    this.iconBtn(`dup-${key}`, "copy", "复制任务", (_e, cx) => this.duplicate(job, cx), t, { subtle: true }),
                     confirming
                       ? div()
-                          .id(`del-cfm-${job.id}`)
+                          .id(`del-cfm-${key}`)
                           .h(24)
                           .px(8)
                           .flex()
@@ -1123,18 +1364,18 @@ export default class Sched extends View {
                           .on_click((_e, cx) => this.remove(job, cx))
                           .child("确认删除")
                       : this.iconBtn(
-                          `del-${job.id}`,
+                          `del-${key}`,
                           "trash",
                           "删除任务",
                           (_e, cx) => {
-                            this.confirmDel = { id: job.id, until: Date.now() + 4000 };
+                            this.confirmDel = { key, until: Date.now() + 4000 };
                             cx.notify();
                           },
                           t,
                           { subtle: true }
                         ),
                     this.iconBtn(
-                      `exp-${job.id}`,
+                      `exp-${key}`,
                       isExpanded ? "chevron-down" : "chevron-right",
                       isExpanded ? "收起详情" : "展开日志与详情",
                       toggleExpand,
@@ -1147,7 +1388,7 @@ export default class Sched extends View {
           .when(!isExpanded && status === "err" && jstate?.last_msg, (el) =>
             el.child(
               h_flex()
-                .id(`err-bar-${job.id}`)
+                .id(`err-bar-${key}`)
                 .mt(9)
                 .px(10)
                 .py(6)
@@ -1388,13 +1629,13 @@ export default class Sched extends View {
   filteredJobs() {
     return this.jobs.filter((j) => {
       const enabled = j.enabled !== false;
-      const st = this.st?.jobs?.[j.id];
+      const st = this.jobState(j);
       if (this.filter === "enabled" && !enabled) return false;
       if (this.filter === "paused" && enabled) return false;
       if (this.filter === "err" && st?.last_status !== "err") return false;
       if (this.query) {
         const meta = actionMeta(j.action);
-        const hay = `${j.id} ${j.name || ""} ${schedText(j.schedule)} ${j.schedule?.cron || ""} ${meta.summary}`.toLowerCase();
+        const hay = `${j.id} ${j.name || ""} ${machineLabel(j._machine)} ${schedText(j.schedule)} ${j.schedule?.cron || ""} ${meta.summary}`.toLowerCase();
         if (!hay.includes(this.query)) return false;
       }
       return true;
@@ -1411,7 +1652,7 @@ export default class Sched extends View {
       all: this.jobs.length,
       enabled: this.jobs.filter((j) => j.enabled !== false).length,
       paused: this.jobs.filter((j) => j.enabled === false).length,
-      err: this.jobs.filter((j) => this.st?.jobs?.[j.id]?.last_status === "err").length,
+      err: this.jobs.filter((j) => this.jobState(j)?.last_status === "err").length,
     };
     const visible = this.filteredJobs();
 
@@ -1443,6 +1684,7 @@ export default class Sched extends View {
               .child(svg(ICON("clock")).size(15)),
             div().font_semibold().text_size(15).text_color(t.foreground).child("Scheduler"),
             this.enginePill(t),
+            ...this.machinePills(t),
             div().flex_1(),
             h_flex()
               .id("open-guide")
@@ -1549,7 +1791,7 @@ export default class Sched extends View {
                       : v_flex()
                           .flex_none()
                           .gap(10)
-                          .children(visible.map((j) => this.jobCard(j, this.st?.jobs?.[j.id], t)))
+                          .children(visible.map((j) => this.jobCard(j, this.jobState(j), t)))
                   )
               )
       )
@@ -1566,7 +1808,7 @@ export default class Sched extends View {
           .text_size(11)
           .text_color(t.dim)
           .children([
-            div().child(`${tilde(JOBS())} · 窗口关闭后仍由 herdr-core 后台运行`),
+            div().child(`${tilde(JOBS())} · 每台电脑各自后台引擎运行，窗口关闭照跑`),
             div().child("点击卡片展开运行历史与日志"),
           ])
       );

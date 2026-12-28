@@ -4,6 +4,25 @@
 herdr-core 终端里（herdr-app 关了任务照跑；机器/core 重启后由侧栏 `sched-entry`
 或面板 `sched` 自动拉起）。
 
+## 多机（每台电脑各自跑引擎）
+
+每台电脑各有一套 `~/.config/herdr-app/sched/`（`jobs.json`、`state.json`、
+`engine.py` 常驻进程）。任务属于**哪台电脑的 jobs.json**，就由那台电脑的引擎执行
+（本机睡眠/关机时远端任务照跑）。面板（`mods/sched`）会聚合本机 + 所有已连接
+电脑（`hc machine ls`）的任务，列表里带机器徽标，操作自动路由到对应电脑；
+`mods/sched-entry` 负责保活各机引擎并把各机 alerts 转成 toast。
+
+所有 CLI 子命令都支持 `--machine <name>`，把该命令转发到对应电脑执行
+（通过 `hc exec --on <name>`，远端需要已安装 herdr-mods）：
+
+```bash
+herdr-sched add --machine mac-mini --name 远端巡检 --every 30 --cmd "df -h" --notify err
+herdr-sched ls --machine mac-mini --json
+herdr-sched status --machine mac-mini --json
+herdr-sched run --machine mac-mini <id>
+herdr-sched rm --machine mac-mini <id>
+```
+
 ## 优先用 CLI：`herdr-sched`
 
 已软链至 `~/.local/bin/herdr-sched`（指向 `~/.config/herdr-app/sched/sched`，避开 zsh 内建 `sched` 命令）：
@@ -20,6 +39,7 @@ herdr-sched run <id>          # 立即触发（禁用状态也能跑）
 herdr-sched ls [--json]       # 任务 + 下次/上次运行 + 耗时
 herdr-sched logs <id> -n 5    # 最近运行历史与输出日志（支持 --json）
 herdr-sched enable|disable|rm <id>
+herdr-sched upsert --json JOB # 新增或替换整条任务（面板写远端任务用）
 herdr-sched status [--json]   # 引擎心跳 + 运行中任务数
 ```
 
