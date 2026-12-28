@@ -8,11 +8,13 @@
            | --argv "claude ..." [--task "first task"] [--tab-name N] [--folder DIR | --here] [--focus])
             [--notify off|err|always] [--disabled]
   herdr-sched ls [--json]           jobs + next/last run
-  herdr-sched logs <id> [-n 5] [--json]
+  herdr-sched logs <id> [-n 5] [--json] [--full]
   herdr-sched rm <id>               delete a job
   herdr-sched enable|disable <id>
   herdr-sched run <id>              fire it now (even if disabled)
-  herdr-sched upsert --json JOB     add or replace a full job record (used by the panel)
+  herdr-sched upsert --json JOB [--new]
+                                    add or replace a full job record (used by the panel);
+                                    --new never replaces: a taken id gets a fresh one
   herdr-sched status [--json]       engine heartbeat + counts
 
 Every subcommand takes --machine <name> to run against that computer's own
@@ -199,11 +201,19 @@ def ls(as_json=False):
         )
 
 
-def logs(jid, limit, as_json=False):
+def logs(jid, limit, as_json=False, full=False):
     st = state().get("jobs", {}).get(jid)
     if not st:
         sys.exit(f"no state for {jid}")
     hist = (st.get("history") or [])[:limit]
+    if full:
+        for item in hist:
+            if item.get("output"):
+                try:
+                    with open(os.path.join(DIR, "runs", os.path.basename(item["output"]))) as f:
+                        item["msg"] = f.read()
+                except OSError:
+                    pass
     if as_json:
         print(json.dumps(hist, ensure_ascii=False, indent=2))
         return
@@ -239,7 +249,7 @@ def remove(jid):
     save(data)
 
 
-def upsert(raw):
+def upsert(raw, new=False):
     try:
         job = json.loads(raw)
     except ValueError as e:
@@ -249,6 +259,9 @@ def upsert(raw):
     data = load()
     jobs = data["jobs"]
     idx = next((i for i, j in enumerate(jobs) if j.get("id") == job["id"]), -1)
+    if new and idx >= 0:
+        job["id"] = f"j{int(time.time()*1000):x}"
+        idx = -1
     if idx >= 0:
         jobs[idx] = job
     else:
@@ -262,6 +275,7 @@ def find_hc():
     for cand in (
         os.environ.get("HC_BIN"),
         shutil.which("hc"),
+        shutil.which("herdr-core"),
         os.path.expanduser("~/.local/bin/hc"),
         os.path.expanduser("~/.local/bin/herdr-core"),
         os.path.expanduser("~/.local/share/herdr-core/current/Contents/MacOS/herdr-core"),
@@ -308,16 +322,14 @@ def status(as_json=False):
 
 
 def main():
-    argv = sys.argv[1:]
-    machine = None
-    if "--machine" in argv:
-        i = argv.index("--machine")
-        if i + 1 >= len(argv):
-            sys.exit("--machine needs a machine name (see `hc machine ls`)")
-        machine = argv[i + 1]
-        del argv[i:i + 2]
-    if machine:
-        sys.exit(remote_sched(machine, argv))
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--machine")
+    known, argv = pre.parse_known_args()
+    if known.machine:
+        for flag, use in (("--self", "--terminal"), ("--here", "--cwd / --folder")):
+            if flag in argv:
+                sys.exit(f"{flag} means this computer; with --machine give {use} explicitly")
+        sys.exit(remote_sched(known.machine, argv))
 
     p = argparse.ArgumentParser(prog="herdr-sched")
     sub = p.add_subparsers(dest="op", required=True)
@@ -350,6 +362,7 @@ def main():
     l.add_argument("id")
     l.add_argument("-n", "--limit", type=int, default=5)
     l.add_argument("--json", action="store_true")
+    l.add_argument("--full", action="store_true", help="whole output instead of its last 2000 characters")
 
     for op in ("rm", "enable", "disable", "run"):
         s = sub.add_parser(op)
@@ -357,6 +370,7 @@ def main():
 
     up = sub.add_parser("upsert")
     up.add_argument("--json", dest="job_json", required=True)
+    up.add_argument("--new", action="store_true")
 
     ls_p = sub.add_parser("ls")
     ls_p.add_argument("--json", action="store_true")
@@ -371,11 +385,11 @@ def main():
     elif a.op == "ls":
         ls(a.json)
     elif a.op == "logs":
-        logs(a.id, a.limit, a.json)
+        logs(a.id, a.limit, a.json, a.full)
     elif a.op == "status":
         status(a.json)
     elif a.op == "upsert":
-        upsert(a.job_json)
+        upsert(a.job_json, a.new)
     elif a.op == "rm":
         remove(a.id)
         print("removed")

@@ -1,1816 +1,841 @@
-// Scheduler — 定时任务主面板 + 引擎日志弹窗 + 命令速查弹窗。
-// 调度引擎是 sched/engine.py，跑在名为 sched-engine 的常驻 hc 终端里：herdr-app 关了任务照跑。
+// Scheduler — 定时任务面板：左边按电脑分组的任务列表，右边详情 / 表单 / 引擎日志。
+// 每台电脑各自跑 sched/engine.py（常驻 hc 终端 sched-engine），关掉窗口任务照跑。
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, InputState, ScrollHandle, TextView } from "gpui-base";
+import { checking, exec, nextCommand, notify, openOverlay, props, readTextFile, run, settings, theme, window } from "herdr";
 import {
-  agents,
-  checking,
-  closeOverlay,
-  exec,
-  hc,
-  home,
-  knownAgents,
-  nextCommand,
-  notify,
-  openOverlay,
-  props,
-  readTextFile,
-  run,
-  settings,
-  theme,
-  writeTextFile,
-} from "herdr";
-import {
-  DIR,
-  ENGINE,
-  ENGINE_NAME,
   ICON,
-  JOBS,
   LOGFILE,
   REFLECT_DIR,
-  RUNNOW,
-  STATE,
   actionMeta,
-  activeCwd,
   ago,
   cloneJobRecord,
-  ensureRemoteEngine,
   extractMdPath,
   fmtDur,
   fmtTime,
   machineLabel,
-  machineOptions,
-  readRemoteText,
-  remoteSched,
-  saveJobsAtomic,
+  readRunOutput,
+  schedCli,
   schedRawTip,
   schedText,
   tilde,
   until,
-  upsertJobRemote,
 } from "./helpers.js";
-import { initForm, renderForm } from "./form.js";
+import { formDirty, initForm, renderForm, submitForm } from "./form.js";
 import { initGuide, renderGuideDialog } from "./guide.js";
+import { ensureEngine, readSources } from "./sources.js";
+import { button, iconButton, segmented, textInput, toggle } from "./ui.js";
 
-const FILTERS = [
-  { id: "all", label: "全部" },
-  { id: "enabled", label: "启用中" },
-  { id: "paused", label: "已暂停" },
-  { id: "err", label: "异常" },
+const WIDE = 820;
+const SHOWN_CHARS = 20000;
+const keyOf = (machine, id) => `${machine || "local"}__${id}`;
+
+const TEMPLATES = [
+  ["terminal", "定时跑一条命令", "测试、巡检、备份，失败了提醒你", { schedule: { every_min: 30 }, action: { type: "exec" }, notify: "err" }],
+  ["message", "定时提醒某个 Agent", "到点把一句话发给正在运行的 Agent", { schedule: { cron: "0 18 * * 1-5" }, action: { type: "prompt", if: "idle" }, notify: "err" }],
+  ["sparkles", "定时启动新 Agent", "比如每晚 22:00 审查当天的改动", { schedule: { cron: "0 22 * * *" }, action: { type: "spawn" }, notify: "always" }],
 ];
 
 export default class Sched extends View {
   init(p, cx) {
     const myProps = p || props() || {};
-    this.isForm = Boolean(myProps.form);
-    this.isLogs = Boolean(myProps.logs);
     this.isGuide = Boolean(myProps.guide);
+    if (this.isGuide) return initGuide(this);
+
     this.handle = cx.focus_handle();
-
-    if (this.isForm) {
-      initForm(this, myProps.form, cx);
-      return;
-    }
-    if (this.isGuide) {
-      initGuide(this);
-      return;
-    }
-    if (this.isLogs) {
-      this.logLines = [];
-      this.logLoading = false;
-      this.logMachine = myProps.machine || null;
-      if (!checking()) this.loadLogs(cx);
-      return;
-    }
-
-    this.jobsRaw = null;
-    this.stateRaw = null;
-    this.jobs = [];
-    this.st = {};
-    this.bySource = {};
-    this.engine = { alive: false };
-    this.err = null;
+    this.listScroll = ScrollHandle.new();
+    this.sources = [];
+    this.loaded = false;
     this.busy = false;
-    this.starting = false;
-    this.restarting = false;
+    this.epoch = 0;
+    this.size = null;
     this.filter = "all";
     this.query = "";
-    this.expanded = new Set();
-    this.selectedRun = {}; // jobId -> history index
-    this.confirmDel = null; // { id, until }
-    this.pendingRun = {}; // jobId -> ts
-    this.copiedKey = null; // 最近一次点了「复制输出」的 job key
-    this.defaultAgent = "claude";
-    this.latestReflection = null; // { name, label, file }
+    this.selected = null;
+    this.pickedRun = {}; // key -> 选中那次执行的 ts，没有就看最新一次
+    this.running = {}; // key -> { at, last }：点了「立即执行」、还没看到结果
+    this.outputs = {}; // 完整输出缓存
+    this.confirmDel = null;
+    this.copied = null;
+    this.form = null;
+    this.log = null; // { machine, lines, loading, error }
+    this.reflection = null;
 
     this.searchFocused = false;
-    this.searchInput = InputState.new({ placeholder: "搜索任务名称、命令、表达式…" });
-    this.searchInput.on("focus", (_e, cx) => {
-      this.searchFocused = true;
-      cx.notify();
-    });
-    this.searchInput.on("blur", (_e, cx) => {
-      this.searchFocused = false;
-      cx.notify();
-    });
-    this.searchInput.on("change", (_e, cx) => {
-      this.query = this.searchInput.value().trim().toLowerCase();
-      cx.notify();
-    });
+    this.search = InputState.new({ placeholder: "搜索任务" });
+    this.search.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
+    this.search.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
+    this.search.on("change", (_e, cx) => { this.query = this.search.value().trim().toLowerCase(); cx.notify(); });
 
     if (checking()) return;
+    this.handle.focus();
     this.refresh(cx);
     this.scanReflections(cx);
-    cx.timer.every(2000, (cx) => this.refresh(cx));
-    cx.timer.every(15000, (cx) => this.scanReflections(cx));
-    cx.spawn(async () => {
-      const list = await knownAgents().catch(() => []);
-      const first = (list || []).find((x) => x.installed);
-      if (first?.run?.length) this.defaultAgent = first.run.join(" ");
-    });
-    cx.spawn(async () => {
+    cx.timer.every(4000, (cx) => { if (window()?.visible !== false) this.refresh(cx); });
+    cx.timer.every(60000, (cx) => { if (window()?.visible !== false) this.scanReflections(cx); });
+    cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "new") this.openForm(null);
-        else if (c === "spawn") this.openForm(null, { action: { type: "spawn" } });
-        else if (c === "prompt") this.openForm(null, { action: { type: "prompt" } });
+        if (c === "new") this.openForm({}, cx);
+        else if (c === "spawn" || c === "prompt") this.openForm({ preset: { action: { type: c } } }, cx);
         else if (c === "guide") this.openGuide();
-      }
-    });
-  }
-
-  // ---- reflections lookup & preview ---------------------------------------
-
-  scanReflections(cx) {
-    cx.spawn(async (cx) => {
-      const dir = REFLECT_DIR();
-      const r = await exec("/bin/ls", ["-1", dir]).catch(() => null);
-      if (!r || r.code !== 0) return;
-      const files = (r.stdout || "")
-        .split("\n")
-        .map((s) => s.trim())
-        .filter((f) => /^\d{4}-\d{2}-\d{2}.*\.md$/.test(f))
-        .sort()
-        .reverse();
-      const top = files[0] || null;
-      const next = top
-        ? { name: top, label: top.replace(/\.md$/, ""), file: `${dir}/${top}` }
-        : null;
-      if (next?.file !== this.latestReflection?.file) {
-        this.latestReflection = next;
         cx.notify();
       }
     });
   }
 
-  openMarkdownPreview(file, title = "Markdown 预览") {
-    run("tab.new", {
-      name: title,
-      mod: "md-preview",
-      props: { file },
-      focus: true,
-    });
-  }
-
-  // ---- engine logs dialog -------------------------------------------------
-
-  loadLogs(cx) {
-    if (this.logLoading) return;
-    this.logLoading = true;
-    cx.spawn(async (cx) => {
-      try {
-        const raw = this.logMachine
-          ? (await readRemoteText(this.logMachine, "sched/engine.log")) || ""
-          : (await readTextFile(LOGFILE()).catch(() => "")) || "";
-        const lines = raw.split("\n").filter(Boolean);
-        this.logLines = lines.slice(-80);
-      } finally {
-        this.logLoading = false;
-        cx.notify();
-      }
-    });
-  }
-
-  renderLogsDialog(t) {
-    const mono = settings().font_family || "JetBrains Mono";
-    return v_flex()
-      .id("sched-logs-dialog")
-      .size_full()
-      .bg(t.popover)
-      .child(
-        h_flex()
-          .flex_none()
-          .px(16)
-          .py(12)
-          .items_center()
-          .justify_between()
-          .border_b_1()
-          .border_color(t.border)
-          .children([
-            h_flex()
-              .gap(8)
-              .items_center()
-              .children([
-                svg(ICON("file-text")).size(15).text_color(t.accent),
-                div().font_semibold().text_size(14).text_color(t.foreground).child(
-                  this.logMachine ? `${this.logMachine} 引擎日志` : "引擎日志"
-                ),
-                div().text_size(11).text_color(t.dim).child(
-                  this.logMachine ? "~/.config/herdr-app/sched/engine.log" : tilde(LOGFILE())
-                ),
-              ]),
-            h_flex()
-              .gap(6)
-              .items_center()
-              .children([
-                h_flex()
-                  .id("logs-refresh")
-                  .h(26)
-                  .px(8)
-                  .gap(5)
-                  .items_center()
-                  .rounded(6)
-                  .cursor_pointer()
-                  .text_size(11.5)
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.loadLogs(cx))
-                  .children([svg(ICON("refresh")).size(12.5), "刷新"]),
-                h_flex()
-                  .id("logs-close")
-                  .w(26)
-                  .h(26)
-                  .rounded(6)
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click(() => closeOverlay(props().overlay))
-                  .child(svg(ICON("x")).size(14)),
-              ]),
-          ])
-      )
-      .child(
-        div()
-          .id("sched-logs-scroll")
-          .flex_1()
-          .min_h(0)
-          .m(14)
-          .rounded(8)
-          .bg(t.background)
-          .border_1()
-          .border_color(t.border)
-          .overflow_y_scrollbar()
-          .child(
-            v_flex()
-              .w_full()
-              .p(12)
-              .gap(2)
-              .children(
-                this.logLines.length
-                  ? this.logLines.map((line, i) =>
-                      div()
-                        .id(`log-${i}`)
-                        .font_family(mono)
-                        .text_size(11.5)
-                        .text_color(
-                          line.includes("-> err") || line.includes("failed")
-                            ? t.blocked
-                            : line.includes("-> ok")
-                            ? t.done
-                            : t.muted
-                        )
-                        .child(line)
-                    )
-                  : [div().text_size(12).text_color(t.dim).child("暂无引擎日志")]
-              )
-          )
-      );
-  }
-
-  // ---- data & engine control ----------------------------------------------
-
-  uiKey(job) {
-    return `${job?._machine || "local"}__${job?.id || ""}`;
-  }
-
-  srcOf(job) {
-    return this.bySource[job?._machine || ""] || {};
-  }
-
-  jobState(job) {
-    return this.srcOf(job)?.st?.jobs?.[job?.id];
-  }
+  // ---- 数据 ----------------------------------------------------------------
 
   refresh(cx) {
     if (this.busy) return;
-    const now = Date.now();
-    if (this.confirmDel && now > this.confirmDel.until) {
-      this.confirmDel = null;
-      cx.notify();
-    }
-    for (const [k, ts] of Object.entries(this.pendingRun)) {
-      if (now - ts > 4000) delete this.pendingRun[k];
-    }
     this.busy = true;
+    const epoch = this.epoch;
     cx.spawn(async (cx) => {
+      let again = false;
       try {
-        const opts = machineOptions();
-        const reads = await Promise.all(
-          opts.map(async (m) => {
-            if (!m.name) {
-              const [jobsRaw, stateRaw] = await Promise.all([
-                readTextFile(JOBS()).catch(() => null),
-                readTextFile(STATE()).catch(() => null),
-              ]);
-              return { machine: null, online: true, jobsRaw, stateRaw };
-            }
-            if (!m.online) return { machine: m.name, online: false, jobsRaw: null, stateRaw: null };
-            const [jobsRaw, stateRaw] = await Promise.all([
-              readRemoteText(m.name, "sched/jobs.json"),
-              readRemoteText(m.name, "sched/state.json"),
-            ]);
-            return { machine: m.name, online: true, jobsRaw, stateRaw };
-          })
-        );
-
-        const nextBySource = {};
-        const nextJobs = [];
-        let err = null;
-        let changed = false;
-        for (const r of reads) {
-          const key = r.machine || "";
-          const prev = this.bySource[key] || {};
-          let st = {};
-          try {
-            st = JSON.parse(r.stateRaw || "{}");
-          } catch {
-            st = {};
-          }
-          const hb = st?.engine?.heartbeat;
-          let alive = hb ? Date.now() / 1000 - hb < 22 : false;
-          if (!r.machine && !alive) {
-            const eng = await this.probeEngine();
-            alive = eng.alive;
-          }
-          if (
-            r.jobsRaw !== prev.jobsRaw ||
-            r.stateRaw !== prev.stateRaw ||
-            alive !== prev.alive ||
-            r.online !== prev.online
-          ) {
-            changed = true;
-          }
-          let jobs = [];
-          try {
-            jobs = JSON.parse(r.jobsRaw || "{}").jobs || [];
-          } catch (e) {
-            if (!err) err = `${r.machine ? `${r.machine} ` : ""}jobs.json 解析失败: ${e.message}`;
-          }
-          for (const j of jobs) nextJobs.push({ ...j, _machine: r.machine || null });
-          nextBySource[key] = {
-            machine: r.machine || null,
-            online: r.online,
-            jobsRaw: r.jobsRaw,
-            stateRaw: r.stateRaw,
-            st,
-            alive,
-          };
-          if (r.machine && r.online && !alive) ensureRemoteEngine(r.machine, false);
+        const next = await readSources(this.sources);
+        // 读的过程中有人改了任务：这份已经旧了，重读。
+        again = epoch !== this.epoch;
+        if (again) return;
+        this.sources = next;
+        this.loaded = true;
+        const now = Date.now();
+        for (const [key, r] of Object.entries(this.running)) {
+          const js = this.find(key)?.js;
+          if (now - r.at > 20000 || js?.running || Number(js?.last_run || 0) > r.last) delete this.running[key];
         }
-
-        const local = nextBySource[""] || { st: {}, alive: false };
-        if (local.alive !== this.engine.alive) changed = true;
-        this.bySource = nextBySource;
-        this.jobsRaw = local.jobsRaw ?? null;
-        this.stateRaw = local.stateRaw ?? null;
-        this.st = local.st || {};
-        this.engine = { alive: Boolean(local.alive) };
-        this.jobs = nextJobs;
-        this.err = err;
-
-        for (const j of this.jobs) {
-          const key = this.uiKey(j);
-          const js = this.jobState(j);
-          if (
-            js?.running ||
-            (js?.last_run && this.pendingRun[key] && js.last_run * 1000 > this.pendingRun[key])
-          ) {
-            delete this.pendingRun[key];
-          }
+        if (!this.find(this.selected)) this.selected = null;
+        if (!this.selected && this.wide()) this.selected = this.visible()[0]?.key || null;
+        this.loadOutput(cx);
+        for (const s of next) {
+          if (!s.online || s.error || s.alive) continue;
+          const err = await ensureEngine(s.machine);
+          if (err) notify({ title: `${machineLabel(s.machine)}的定时引擎没能启动`, body: err, level: "error" });
         }
-
-        if (!local.alive && !this.restarting) this.startEngine(cx);
-        if (changed || !local.alive) cx.notify();
       } finally {
         this.busy = false;
+        cx.notify();
+        if (again) this.refresh(cx);
       }
     });
   }
 
-  async probeEngine() {
-    const r = await hc(["get", ENGINE_NAME, "--json"]).catch(() => null);
-    if (!r || r.code !== 0) return { alive: false };
-    try {
-      const t = JSON.parse(r.stdout);
-      const live = t.state === "live";
-      const mine =
-        (t.argv || []).join(" ").includes("engine.py") ||
-        (t.foreground?.argv || []).join(" ").includes("engine.py") ||
-        (t.labels || {})["herdr.sched"] === "engine";
-      if (live && mine) return { alive: true };
-      if (!live) await hc(["rm", ENGINE_NAME]).catch(() => {});
-      return { alive: false };
-    } catch {
-      return { alive: false };
-    }
+  all() {
+    return this.sources.flatMap((src) =>
+      src.jobs.map((job) => ({ key: keyOf(src.machine, job.id), src, job, js: src.st.jobs?.[job.id] || {} }))
+    );
   }
 
-  startEngine(cx) {
-    if (this.starting) return;
-    this.starting = true;
+  find(key) {
+    return key ? this.all().find((x) => x.key === key) || null : null;
+  }
+
+  visible() {
+    return this.all().filter(({ job, js, src }) => {
+      if (this.filter === "err" && js.last_status !== "err") return false;
+      if (this.filter === "paused" && job.enabled !== false) return false;
+      if (!this.query) return true;
+      return `${job.name || ""} ${job.id} ${machineLabel(src.machine)} ${schedText(job.schedule)} ${actionMeta(job.action).summary}`.toLowerCase().includes(this.query);
+    });
+  }
+
+  wide() {
+    return !this.size || this.size.width >= WIDE;
+  }
+
+  scanReflections(cx) {
+    cx.spawn(async (cx) => {
+      const r = await exec("/bin/ls", ["-1", REFLECT_DIR()]).catch(() => null);
+      const top = (r?.code === 0 ? r.stdout : "").split("\n").filter((f) => /^\d{4}-\d{2}-\d{2}.*\.md$/.test(f)).sort().pop() || null;
+      if (top !== this.reflection) { this.reflection = top; cx.notify(); }
+    });
+  }
+
+  runOf(item) {
+    const hist = item.js.history || [];
+    return hist.find((h) => h.ts === this.pickedRun[item.key]) || hist[0] || null;
+  }
+
+  loadOutput(cx) {
+    const item = this.find(this.selected);
+    const entry = item && this.runOf(item);
+    if (!entry?.output) return;
+    const id = `${item.src.machine || ""}/${entry.output}`;
+    if (this.outputs[id] !== undefined) return;
+    this.outputs[id] = null;
+    cx.spawn(async (cx) => {
+      this.outputs[id] = (await readRunOutput(item.src.machine, entry.output)) ?? false;
+      cx.notify();
+    });
+  }
+
+  // ---- 操作 ----------------------------------------------------------------
+
+  /** 先改界面再执行，失败了提示并读回真实状态。 */
+  act(item, args, title, cx, done) {
+    this.epoch++;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await schedCli(item.src.machine, args);
+      this.epoch++;
+      if (!r.ok) notify({ title, body: r.error, level: "error" });
+      done?.(r, cx);
+      this.refresh(cx);
+    });
+  }
+
+  toggleJob(item, cx) {
+    const on = item.job.enabled === false;
+    item.job.enabled = on;
+    this.act(item, [on ? "enable" : "disable", item.job.id], on ? "没能启用任务" : "没能暂停任务", cx);
+  }
+
+  runNow(item, cx) {
+    if (item.js.running || this.running[item.key]) return;
+    this.running[item.key] = { at: Date.now(), last: Number(item.js.last_run || 0) };
+    delete this.pickedRun[item.key];
+    this.act(item, ["run", item.job.id], "没能执行任务", cx, (r, cx) => {
+      if (!r.ok) delete this.running[item.key];
+      cx.timer.after(1500, (cx) => this.refresh(cx));
+    });
+  }
+
+  duplicate(item, cx) {
+    const copy = cloneJobRecord(item.job);
+    this.act(item, ["upsert", "--new", "--json", JSON.stringify(copy)], "没能复制任务", cx, (r) => {
+      if (r.ok) this.selected = keyOf(item.src.machine, r.out);
+    });
+  }
+
+  remove(item, cx) {
+    this.confirmDel = null;
+    const keys = this.visible().map((x) => x.key);
+    const at = keys.indexOf(item.key);
+    item.src.jobs = item.src.jobs.filter((j) => j.id !== item.job.id);
+    this.selected = this.wide() ? keys[at + 1] || keys[at - 1] || null : null;
+    this.act(item, ["rm", item.job.id], "没能删除任务", cx);
+  }
+
+  copy(id, text, cx) {
+    cx.write_to_clipboard(text);
+    this.copied = id;
+    cx.notify();
+    cx.timer.after(1600, (cx) => { if (this.copied === id) { this.copied = null; cx.notify(); } });
+  }
+
+  /** 离开表单前确认没有丢东西，再做 go。 */
+  leaveForm(cx, go = () => {}) {
+    if (formDirty(this)) this.form.askLeave = go;
+    else { this.form = null; go(cx); }
+    this.handle.focus();
+    cx.notify();
+  }
+
+  openForm(opts, cx) {
+    this.leaveForm(cx, (cx) => { this.log = null; initForm(this, opts, cx); });
+  }
+
+  afterSave(machine, id, cx) {
+    this.selected = keyOf(machine, id);
+    this.filter = "all";
+    this.search.set_value("");
+    this.query = "";
+    this.epoch++;
+    this.handle.focus();
+    this.refresh(cx);
+  }
+
+  select(key, cx) {
+    this.leaveForm(cx, (cx) => {
+      this.log = null;
+      this.confirmDel = null;
+      this.selected = key;
+      this.loadOutput(cx);
+    });
+  }
+
+  openLog(machine, cx) {
+    this.leaveForm(cx, (cx) => {
+      this.log = { machine, lines: [], loading: true, error: null };
+      this.loadLog(cx);
+    });
+  }
+
+  loadLog(cx) {
+    const log = this.log;
+    log.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await hc([
-          "run", "--bg", "--name", ENGINE_NAME,
-          "--label", "herdr.sched=engine",
-          "--cwd", DIR(),
-          "--", "python3", ENGINE(),
-        ]).catch((e) => ({ code: 1, stderr: String(e) }));
-        if (r.code !== 0) {
-          notify({
-            title: "Scheduler",
-            body: `引擎启动失败: ${(r.stderr || r.stdout || "").slice(0, 120)}`,
-            level: "error",
-          });
-        }
+        let raw;
+        if (log.machine) {
+          const r = await exec("sh", ["-c", 'tail -n 200 "$HOME/.config/herdr-app/sched/engine.log"'], { on: log.machine });
+          if (r.code !== 0) throw new Error(r.stderr.trim());
+          raw = r.stdout;
+        } else raw = (await readTextFile(LOGFILE())) || "";
+        // 一条记录可能有好几行，以时间开头的行才是新的一条。
+        log.lines = raw.trim().split(/\n(?=\d\d:\d\d:\d\d )/).filter(Boolean).slice(-200);
+        log.error = null;
+      } catch (e) {
+        log.error = String(e?.message || e).slice(0, 200);
       } finally {
-        this.starting = false;
+        log.loading = false;
         cx.notify();
       }
     });
   }
 
-  restartEngine(cx) {
+  restartEngine(machine, cx) {
     if (this.restarting) return;
     this.restarting = true;
     cx.notify();
     cx.spawn(async (cx) => {
-      try {
-        await hc(["kill", ENGINE_NAME]).catch(() => null);
-        await hc(["rm", ENGINE_NAME]).catch(() => null);
-        const r = await hc([
-          "run", "--bg", "--name", ENGINE_NAME,
-          "--label", "herdr.sched=engine",
-          "--cwd", DIR(),
-          "--", "python3", ENGINE(),
-        ]).catch((e) => ({ code: 1, stderr: String(e) }));
-        if (r.code === 0) {
-          notify({ title: "Scheduler", body: "调度引擎已重启", level: "success", timeout: 2200 });
-        } else {
-          notify({
-            title: "Scheduler",
-            body: `引擎重启失败: ${(r.stderr || r.stdout || "").slice(0, 120)}`,
-            level: "error",
-          });
-        }
-      } finally {
-        this.restarting = false;
-        this.refresh(cx);
-      }
-    });
-  }
-
-  // ---- job mutations ------------------------------------------------------
-
-  toggle(job, cx) {
-    cx.spawn(async (cx) => {
-      let ok = false;
-      let detail = "";
-      if (job._machine) {
-        const r = await remoteSched(job._machine, [job.enabled === false ? "enable" : "disable", job.id]);
-        ok = r.ok;
-        detail = r.stderr || r.stdout;
-      } else {
-        const res = await saveJobsAtomic((jobs) => {
-          const j = jobs.find((x) => x.id === job.id);
-          if (j) j.enabled = j.enabled === false;
-        });
-        ok = res.ok;
-      }
-      if (!ok) {
-        notify({
-          title: "Scheduler",
-          body: `保存失败${detail ? `：${detail.slice(0, 120)}` : "，请重试"}`,
-          level: "error",
-        });
-      }
+      const err = await ensureEngine(machine, { restart: true });
+      this.restarting = false;
+      notify(err
+        ? { title: `${machineLabel(machine)}的引擎没能重启`, body: err, level: "error" }
+        : { title: `${machineLabel(machine)}的引擎已重启`, level: "success", timeout: 2200 });
+      this.epoch++;
       this.refresh(cx);
-    });
-  }
-
-  duplicate(job, cx) {
-    cx.spawn(async (cx) => {
-      const copy = cloneJobRecord(job);
-      let ok = false;
-      let detail = "";
-      if (job._machine) {
-        const r = await upsertJobRemote(job._machine, copy);
-        ok = r.ok;
-        detail = r.stderr || r.stdout;
-      } else {
-        const res = await saveJobsAtomic((jobs) => {
-          const idx = jobs.findIndex((x) => x.id === job.id);
-          if (idx >= 0) jobs.splice(idx + 1, 0, copy);
-          else jobs.push(copy);
-        });
-        ok = res.ok;
-      }
-      if (ok) {
-        notify({ title: "Scheduler", body: `已复制为「${copy.name}」（默认暂停）`, level: "info", timeout: 2400 });
-      } else if (detail) {
-        notify({ title: "Scheduler", body: `复制失败：${detail.slice(0, 120)}`, level: "error" });
-      }
-      this.refresh(cx);
-    });
-  }
-
-  remove(job, cx) {
-    cx.spawn(async (cx) => {
-      this.confirmDel = null;
-      this.expanded.delete(this.uiKey(job));
-      let ok = false;
-      let detail = "";
-      if (job._machine) {
-        const r = await remoteSched(job._machine, ["rm", job.id]);
-        ok = r.ok;
-        detail = r.stderr || r.stdout;
-      } else {
-        const res = await saveJobsAtomic((jobs) => {
-          const i = jobs.findIndex((x) => x.id === job.id);
-          if (i >= 0) jobs.splice(i, 1);
-        });
-        ok = res.ok;
-      }
-      if (!ok) {
-        notify({
-          title: "Scheduler",
-          body: `删除失败${detail ? `：${detail.slice(0, 120)}` : "，请重试"}`,
-          level: "error",
-        });
-      }
-      this.refresh(cx);
-    });
-  }
-
-  runNow(job, cx) {
-    const key = this.uiKey(job);
-    this.pendingRun[key] = Date.now();
-    cx.notify();
-    cx.spawn(async (cx) => {
-      if (job._machine) {
-        const r = await remoteSched(job._machine, ["run", job.id]);
-        if (!r.ok) {
-          delete this.pendingRun[key];
-          notify({
-            title: "Scheduler",
-            body: `触发失败（${job._machine}）：${(r.stderr || r.stdout || "未知错误").slice(0, 120)}`,
-            level: "error",
-          });
-          cx.notify();
-        }
-      } else {
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const old = await readTextFile(RUNNOW()).catch(() => null);
-          const ok = await writeTextFile(RUNNOW(), (old || "") + job.id + "\n", old)
-            .then(() => true)
-            .catch(() => false);
-          if (ok) break;
-        }
-      }
-      cx.timer.after(800, (cx) => this.refresh(cx));
-    });
-  }
-
-  openForm(job, preset = null) {
-    openOverlay({
-      mod: "sched",
-      props: { form: { edit: job || null, preset } },
-      kind: "dialog",
-      width: 560,
-      height: 680,
-    });
-  }
-
-  openLogs(machine = null) {
-    openOverlay({
-      mod: "sched",
-      props: { logs: true, machine: machine || null },
-      kind: "dialog",
-      width: 600,
-      height: 460,
+      if (this.log) this.loadLog(cx);
     });
   }
 
   openGuide() {
-    openOverlay({
-      mod: "sched",
-      props: { guide: true },
-      kind: "dialog",
-      width: 640,
-      height: 600,
-    });
+    openOverlay({ mod: "sched", props: { guide: true }, kind: "dialog", width: 640, height: 600 });
   }
 
-  // ---- UI building blocks -------------------------------------------------
+  openReport(file, name) {
+    run("tab.new", { name, mod: "md-preview", props: { file }, focus: true });
+  }
 
-  iconBtn(id, icon, tip, onClick, t, opts = {}) {
-    const danger = Boolean(opts.danger);
-    const spinning = Boolean(opts.spinning);
-    const subtle = Boolean(opts.subtle);
+  onKey(e, cx) {
+    if (e.key === "escape") {
+      if (this.form) this.leaveForm(cx);
+      else if (this.confirmDel) this.confirmDel = null;
+      else if (this.log) this.log = null;
+      else if (this.searchFocused) { this.search.set_value(""); this.query = ""; this.handle.focus(); }
+      else if (!this.wide()) this.selected = null;
+      else return;
+      cx.stop_propagation();
+      return cx.notify();
+    }
+    if (this.form && (e.keystroke === "cmd-enter" || e.keystroke === "ctrl-enter")) {
+      submitForm(this, cx);
+      return cx.stop_propagation();
+    }
+    if (this.form || this.searchFocused || e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return;
+    const item = this.find(this.selected);
+    if (e.key === "up" || e.key === "down") {
+      const list = this.visible();
+      if (!list.length) return;
+      const at = list.findIndex((x) => x.key === this.selected);
+      const next = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + (e.key === "down" ? 1 : -1)))];
+      this.select(next.key, cx);
+      this.listScroll.scroll_to_item(this.rowIndex?.[next.key] ?? 0);
+    } else if (e.key === "/") this.search.focus();
+    else if (e.key === "n") this.openForm({}, cx);
+    else if (item && e.key === "r") this.runNow(item, cx);
+    else if (item && (e.key === "e" || e.key === "enter")) this.openForm({ edit: { ...item.job, _machine: item.src.machine } }, cx);
+    else if (item && e.key === "space") this.toggleJob(item, cx);
+    else return;
+    cx.stop_propagation();
+  }
+
+  // ---- 列表 ----------------------------------------------------------------
+
+  statusMark(item, t) {
+    const { job, js } = item;
+    if (js.running || this.running[item.key]) return svg(ICON("spinner")).size(14).flex_none().text_color(t.working).spin(900);
+    if (job.enabled === false) return svg(ICON("pause")).size(14).flex_none().text_color(t.dim);
+    if (js.last_status === "err") return svg(ICON("alert")).size(14).flex_none().text_color(t.blocked);
+    if (js.last_status === "ok") return svg(ICON("check")).size(14).flex_none().text_color(t.done);
+    return svg(ICON("clock")).size(14).flex_none().text_color(t.muted);
+  }
+
+  nextText({ key, job, js }) {
+    if (js.running || this.running[key]) return "执行中";
+    if (job.enabled === false) return js.done ? "已完成" : "已暂停";
+    if (js.schedule_error) return "时间有误";
+    return until(js.next_run);
+  }
+
+  row(item, t) {
+    const { key, job, js } = item;
+    const active = key === this.selected && !this.log && (!this.form || this.form.edit?.id === job.id);
+    const off = job.enabled === false;
     return h_flex()
-      .id(id)
-      .w(26)
-      .h(26)
-      .rounded(6)
+      .id(`row-${key}`)
+      .flex_none()
+      .mx(8)
+      .px(10)
+      .h(50)
+      .gap(10)
       .items_center()
-      .justify_center()
+      .rounded(8)
       .cursor_pointer()
-      .tooltip(tip)
-      .text_color(danger ? t.blocked : subtle ? t.dim : t.muted)
-      .hover((s) => s.bg(t.hover).text_color(danger ? t.blocked : t.foreground))
-      .on_click(onClick)
+      .bg(active ? t.selected : t.chrome)
+      .when(!active, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => this.select(key, cx))
+      .child(this.statusMark(item, t))
       .child(
-        svg(ICON(icon))
-          .size(13.5)
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(2)
+          .child(div().truncate().text_size(13).font_medium().text_color(off ? t.muted : t.foreground).child(job.name || job.id))
+          .child(div().truncate().text_size(11.5).text_color(t.muted).child(schedText(job.schedule)))
+      )
+      .child(
+        v_flex()
           .flex_none()
-          .when(spinning, (el) => el.spin(900))
+          .items_end()
+          .gap(2)
+          .child(div().text_size(12).text_color(js.schedule_error ? t.blocked : off ? t.muted : t.foreground).child(this.nextText(item)))
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(js.last_status === "err" ? t.blocked : t.muted)
+              .child(js.last_run ? `${ago(js.last_run)}${js.last_status === "err" ? "失败" : js.last_status === "skip" ? "跳过" : ""}` : "还没跑过")
+          )
       );
   }
 
-  enginePill(t) {
-    const alive = this.engine.alive;
-    const hb = this.st?.engine?.heartbeat;
-    const pid = this.st?.engine?.pid;
-    const runningList = this.st?.engine?.running || [];
-    const dotColor = this.restarting || this.starting
-      ? t.working
-      : alive
-      ? runningList.length > 0
-        ? t.working
-        : t.done
-      : t.blocked;
-    const label = this.restarting
-      ? "正在重启…"
-      : !alive
-      ? this.starting
-        ? "启动中…"
-        : "引擎离线"
-      : runningList.length > 0
-      ? `${runningList.length} 个执行中`
-      : "引擎在线";
-    const tip = alive
-      ? `PID ${pid || "?"} · 心跳 ${ago(hb)} · 点击查看引擎日志`
-      : "引擎未连接，点击查看引擎日志";
-
-    return h_flex()
-      .id("engine-pill")
-      .h(24)
-      .px(9)
-      .gap(6)
-      .items_center()
-      .rounded_full()
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
-      .cursor_pointer()
-      .tooltip(tip)
-      .hover((s) => s.bg(t.hover))
-      .on_click(() => this.openLogs())
-      .children([
-        runningList.length > 0
-          ? svg(ICON("spinner")).size(11).text_color(t.working).spin(900)
-          : div().size(6).rounded_full().bg(dotColor),
-        div().text_size(11.5).text_color(t.muted).child(label),
-      ]);
-  }
-
-  machinePills(t) {
-    const remotes = machineOptions().filter((m) => m.name);
-    if (!remotes.length) return [];
-    return remotes.map((m) => {
-      const src = this.bySource[m.name] || {};
-      const alive = Boolean(src.alive);
-      const dot = !m.online ? t.dim : alive ? t.done : t.blocked;
-      const tip = !m.online
-        ? `${m.name} · 未连接`
-        : alive
-        ? `${m.name} · 调度引擎在线 · 点击查看该机引擎日志`
-        : `${m.name} · 调度引擎离线（会自动尝试拉起）· 点击查看日志`;
-      return h_flex()
-        .id(`machine-pill-${m.name}`)
-        .h(24)
-        .px(9)
-        .gap(6)
-        .items_center()
-        .rounded_full()
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.border)
-        .cursor_pointer()
-        .tooltip(tip)
-        .hover((s) => s.bg(t.hover))
-        .on_click(() => this.openLogs(m.name))
-        .children([
-          div().size(6).rounded_full().bg(dot),
-          div().text_size(11.5).text_color(t.muted).child(m.name),
-        ]);
-    });
-  }
-
-  newJobButton(t, id) {
-    return h_flex()
-      .id(id)
-      .h(30)
-      .px(13)
-      .gap(5)
-      .items_center()
-      .rounded(7)
-      .bg(t.solid)
-      .text_color(t.solid_foreground)
-      .text_size(12)
-      .font_medium()
-      .cursor_pointer()
-      .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
-      .on_click(() => this.openForm(null))
-      .children([svg(ICON("plus")).size(13.5).flex_none(), "新建任务"]);
-  }
-
-  actionBadge(meta, enabled, t) {
-    const color = !enabled
-      ? t.dim
-      : meta.kind === "prompt"
-      ? t.working
-      : meta.kind === "spawn"
-      ? t.accent
-      : t.foreground;
-    return h_flex()
-      .w(32)
-      .h(32)
-      .flex_none()
-      .rounded(8)
-      .bg(t.raised)
-      .border_1()
-      .border_color(t.border)
-      .items_center()
-      .justify_center()
-      .text_color(color)
-      .tooltip(meta.label)
-      .child(svg(ICON(meta.icon)).size(14.5));
-  }
-
-  statusIcon(status, t) {
-    if (status === "ok") return svg(ICON("check")).size(12).flex_none().text_color(t.done);
-    if (status === "err") return svg(ICON("alert")).size(12).flex_none().text_color(t.blocked);
-    if (status === "skip") return svg(ICON("skip")).size(12).flex_none().text_color(t.idle);
-    return null;
-  }
-
-  // ---- Bento overview strip -----------------------------------------------
-
-  overviewStrip(counts, t) {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todaySec = todayStart.getTime() / 1000;
-
-    let todayRuns = 0;
-    let nextDue = null;
-    for (const j of this.jobs) {
-      const js = this.jobState(j);
-      if (!js) continue;
-      for (const h of js.history || []) {
-        if ((h.ts || 0) >= todaySec) todayRuns++;
-      }
-      if (j.enabled !== false && js.next_run && (!nextDue || js.next_run < nextDue.ts)) {
-        nextDue = { ts: js.next_run, name: j.name || j.id };
-      }
-    }
-    let runningCount = 0;
-    for (const src of Object.values(this.bySource)) {
-      runningCount += (src?.st?.engine?.running || []).length;
-    }
-
-    const card = (id, label, value, sub, accentColor, onClick = null) =>
-      v_flex()
-        .id(id)
-        .flex_1()
-        .min_w(0)
-        .px(14)
-        .py(12)
-        .gap(4)
-        .rounded(10)
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.border)
-        .shadow_xs()
-        .when(Boolean(onClick), (el) =>
-          el.cursor_pointer().hover((s) => s.bg(t.hover).border_color(t.input)).on_click(onClick)
-        )
-        .children([
-          div().text_size(11).text_color(t.dim).child(label),
-          div().truncate().text_size(16).font_semibold().text_color(accentColor || t.foreground).child(value),
-          div().truncate().text_size(11).text_color(t.muted).child(sub),
-        ]);
-
-    const refl = this.latestReflection;
-    return h_flex()
-      .flex_none()
-      .gap(10)
-      .children([
-        card(
-          "kpi-active",
-          "启用任务",
-          `${counts.enabled} / ${counts.all}`,
-          nextDue ? `最近待跑：${until(nextDue.ts)}` : "暂无待触发计划",
-          t.foreground,
-          (_e, cx) => {
-            this.filter = "enabled";
-            cx.notify();
-          }
-        ),
-        card(
-          "kpi-runs",
-          "今日执行",
-          `${todayRuns} 次`,
-          runningCount > 0
-            ? `${runningCount} 个任务正在执行`
-            : "各机后台引擎自动调度",
-          todayRuns > 0 ? t.accent : t.foreground
-        ),
-        card(
-          "kpi-health",
-          "运行健康度",
-          counts.err > 0 ? `${counts.err} 个异常` : "全部正常",
-          counts.err > 0 ? "点击筛选查看异常任务" : "所有已执行任务均无报错",
-          counts.err > 0 ? t.blocked : t.done,
-          counts.err > 0
-            ? (_e, cx) => {
-                this.filter = "err";
-                cx.notify();
-              }
-            : null
-        ),
-        v_flex()
-          .id("kpi-reflection")
-          .flex_1()
-          .min_w(0)
-          .px(14)
-          .py(12)
-          .gap(4)
-          .rounded(10)
-          .bg(t.surface)
-          .border_1()
-          .border_color(refl ? t.border : t.border)
-          .shadow_xs()
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover).border_color(t.accent))
-          .tooltip(refl ? `打开 ${tilde(refl.file)}` : "查看会话反思命令用法")
-          .on_click(() => {
-            if (refl) this.openMarkdownPreview(refl.file, `反思 ${refl.label}`);
-            else this.openGuide();
-          })
-          .children([
-            h_flex()
-              .items_center()
-              .justify_between()
-              .children([
-                div().text_size(11).text_color(t.dim).child("最新会话反思"),
-                svg(ICON(refl ? "external" : "calendar")).size(12).text_color(t.accent),
-              ]),
-            div()
-              .truncate()
-              .text_size(15)
-              .font_semibold()
-              .text_color(refl ? t.foreground : t.muted)
-              .child(refl ? refl.label : "尚未生成"),
-            div()
-              .truncate()
-              .text_size(11)
-              .text_color(refl ? t.accent : t.dim)
-              .child(refl ? "点击在 Herdr 中阅读 →" : "点击查看 herdr-reflect 用法"),
-          ]),
-      ]);
-  }
-
-  // ---- job card -----------------------------------------------------------
-
-  copyOutput(key, current, cx) {
-    const text = current?.msg || "";
-    if (!text) return;
-    cx.write_to_clipboard(text);
-    this.copiedKey = `out:${key}`;
-    notify({
-      title: "已复制执行输出",
-      body: `共 ${text.length} 字符`,
-      level: "success",
-      timeout: 1600,
-    });
-    cx.notify();
-    cx.timer.after(1600, (cx) => {
-      if (this.copiedKey === `out:${key}`) {
-        this.copiedKey = null;
-        cx.notify();
-      }
-    });
-  }
-
-  jobDetails(job, jstate, t) {
-    const mono = settings().font_family || "JetBrains Mono";
-    const key = this.uiKey(job);
-    const hist = Array.isArray(jstate?.history) ? jstate.history : [];
-    const selIdx = Math.min(this.selectedRun[key] ?? 0, Math.max(0, hist.length - 1));
-    const current = hist[selIdx] || null;
-    const a = job.action || {};
-    const mdFile = extractMdPath(current?.msg, home());
-
-    const metaBits = [
-      `ID: ${job.id}`,
-      `电脑: ${machineLabel(job._machine)}`,
-      ...(job.schedule?.cron ? [`Cron: ${job.schedule.cron}`] : []),
-      `累计执行 ${jstate?.run_count || 0} 次`,
-      ...(a.type === "exec" && a.cwd ? [`目录: ${tilde(a.cwd)}`] : []),
-      ...(a.type === "exec" && job.timeout_sec ? [`超时: ${job.timeout_sec}s`] : []),
-      ...(a.type === "prompt" ? [`目标: ${a.terminal}${a.if === "idle" ? "（仅空闲）" : ""}`] : []),
-      ...(a.type === "spawn" && a.folder ? [`目录: ${tilde(a.folder)}`] : []),
-      ...(job.notify ? [`提醒: ${job.notify === "always" ? "每次" : "仅失败"}`] : []),
-    ];
-
+  groupHead(src, count, t) {
+    const [color, text] = !src.online
+      ? [t.dim, "未连接"]
+      : src.error
+        ? [t.blocked, "读取失败"]
+        : src.alive
+          ? [t.done, "引擎在线"]
+          : [t.working, "引擎启动中"];
     return v_flex()
-      .pt(12)
-      .mt(12)
-      .border_t_1()
-      .border_color(t.border)
-      .gap(10)
+      .flex_none()
+      .px(18)
+      .pt(14)
+      .pb(6)
+      .gap(3)
       .child(
         h_flex()
-          .gap(12)
-          .overflow_x_scroll()
-          .children(
-            metaBits.map((bit, i) =>
-              div().id(`meta-${key}-${i}`).flex_none().text_size(11).text_color(t.dim).child(bit)
+          .items_center()
+          .gap(7)
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(machineLabel(src.machine)))
+          .child(div().text_size(12).text_color(t.muted).child(String(count)))
+          .child(div().flex_1())
+          .child(
+            h_flex()
+              .id(`engine-${src.machine || "local"}`)
+              .gap(6)
+              .px(6)
+              .h(20)
+              .items_center()
+              .rounded(5)
+              .cursor_pointer()
+              .tooltip("查看引擎日志")
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.openLog(src.machine, cx))
+              .child(div().size(6).rounded_full().bg(color))
+              .child(div().text_size(11.5).text_color(t.muted).child(text))
+          )
+      )
+      .when(Boolean(src.error), (el) =>
+        el.child(
+          div()
+            .text_size(11.5)
+            .text_color(t.blocked)
+            .whitespace_normal()
+            .child(`${src.error}${src.readAt ? `。下面是 ${ago(src.readAt / 1000)}的数据` : ""}`)
+        )
+      );
+  }
+
+  listPane(t) {
+    const all = this.all();
+    const visible = this.visible();
+    const errs = all.filter((x) => x.js.last_status === "err").length;
+    const paused = all.filter((x) => x.job.enabled === false).length;
+    const rows = [];
+    this.rowIndex = {};
+    for (const src of this.sources) {
+      const mine = visible.filter((x) => x.src === src);
+      const filtering = this.query || this.filter !== "all";
+      if (filtering && !mine.length) continue;
+      if (this.sources.length > 1 || src.error) rows.push(this.groupHead(src, mine.length, t));
+      for (const item of mine) {
+        this.rowIndex[item.key] = rows.length;
+        rows.push(this.row(item, t));
+      }
+    }
+    if (!this.loaded) {
+      rows.push(...[0, 1, 2, 3].map((i) => div().id(`sk-${i}`).flex_none().mx(16).mt(12).h(38).rounded(8).bg(t.raised).loop("opacity", { from: 0.35, to: 0.8, period: 1200 })));
+    } else if (!visible.length && all.length) {
+      rows.push(
+        v_flex()
+          .py(40)
+          .gap(10)
+          .items_center()
+          .child(div().text_size(12.5).text_color(t.muted).child("没有符合的任务"))
+          .child(button("clear-filter", "显示全部", (_e, cx) => { this.filter = "all"; this.query = ""; this.search.set_value(""); cx.notify(); }, t))
+      );
+    }
+    return v_flex()
+      .h_full()
+      .min_h(0)
+      .bg(t.chrome)
+      .child(
+        h_flex()
+          .flex_none()
+          .h(52)
+          .pl(18)
+          .pr(12)
+          .gap(2)
+          .items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child("定时任务"))
+          .when(Boolean(this.reflection), (el) =>
+            el.child(iconButton("reflection", "calendar", `最新会话反思 ${this.reflection.slice(0, 10)}`, () => this.openReport(`${REFLECT_DIR()}/${this.reflection}`, `反思 ${this.reflection.slice(0, 10)}`), t))
+          )
+          .child(iconButton("guide", "book", "命令行用法", () => this.openGuide(), t))
+          .child(div().w(6))
+          .child(button("new-job", "新建", (_e, cx) => this.openForm({}, cx), t, { icon: "plus", kind: "primary", tip: "新建任务（N）" }))
+      )
+      .child(
+        v_flex()
+          .flex_none()
+          .px(12)
+          .pb(10)
+          .gap(8)
+          .border_b_1()
+          .border_color(t.border)
+          .child(textInput(this.search, this.searchFocused, t, { icon: "search" }))
+          .child(
+            segmented(
+              "filter",
+              [
+                { id: "all", label: "全部", count: all.length },
+                { id: "err", label: "失败", count: errs, color: errs ? t.blocked : null },
+                { id: "paused", label: "已暂停", count: paused },
+              ],
+              this.filter,
+              (id, cx) => { this.filter = id; cx.notify(); },
+              t,
+              { fill: true }
             )
           )
+      )
+      .child(v_flex().id("sched-list").flex_1().min_h(0).pb(12).gap(1).overflow_y_scroll().track_scroll(this.listScroll).children(rows));
+  }
+
+  // ---- 右侧 ----------------------------------------------------------------
+
+  facts(item, t) {
+    const { job, js, src } = item;
+    const a = job.action || {};
+    const folder = a.cwd || a.folder;
+    const rows = [
+      ["时间", schedText(job.schedule), schedRawTip(job.schedule)],
+      ["下次", js.schedule_error || (job.enabled === false ? this.nextText(item) : js.next_run ? `${until(js.next_run)}（${fmtTime(js.next_run).slice(0, 11)}）` : "—")],
+      ["电脑", machineLabel(src.machine)],
+      ...(folder ? [["目录", tilde(folder), folder]] : []),
+      ...(a.type === "prompt" ? [["发给", `${a.terminal}${a.if === "idle" ? "，仅空闲时" : ""}`]] : []),
+      ...(a.type === "exec" ? [["最长", fmtDur((job.timeout_sec || 600) * 1000)]] : []),
+      ["提醒", job.notify === "always" ? "每次" : job.notify === "err" ? "失败时" : "不提醒"],
+      ["累计", `${js.run_count || 0} 次`],
+    ];
+    return h_flex()
+      .w_full()
+      .flex_wrap()
+      .gap(20)
+      .children(
+        rows.map(([label, value, tip], i) =>
+          v_flex()
+            .id(`fact-${i}`)
+            .gap(2)
+            .when(Boolean(tip), (el) => el.tooltip(tip))
+            .child(div().text_size(11.5).text_color(t.muted).child(label))
+            .child(div().text_size(12.5).text_color(t.foreground).child(value))
+        )
+      );
+  }
+
+  detailPane(item, t) {
+    const { key, job, js, src } = item;
+    const mono = settings().font_family || "JetBrains Mono";
+    const a = job.action || {};
+    const running = Boolean(js.running || this.running[key]);
+    const what = a.type === "prompt" ? a.text : a.type === "spawn" ? `${(a.argv || []).join(" ")}${a.task ? `\n${a.task}` : ""}` : a.cmd;
+    const hist = js.history || [];
+    const entry = this.runOf(item);
+    const full = entry?.output ? this.outputs[`${src.machine || ""}/${entry.output}`] : entry?.msg;
+    const text = full || entry?.msg || "";
+    const shown = text.length > SHOWN_CHARS ? text.slice(-SHOWN_CHARS) : text;
+    const report = src.machine ? null : extractMdPath(text, REFLECT_DIR().split("/.config/")[0]);
+    const fence = "`".repeat(Math.max(3, ...(shown.match(/`+/g) || []).map((s) => s.length + 1)));
+    const note = entry?.output && full === null
+      ? "正在读取完整输出"
+      : entry?.output && full === false
+        ? "完整输出读取失败，下面是末尾 2000 字符"
+        : text.length > SHOWN_CHARS
+          ? `共 ${text.length} 字符，这里显示末尾 ${SHOWN_CHARS} 字符，复制会得到全部`
+          : null;
+    // 空间够时输出框占满剩余高度、自己滚；太矮时整栏一起滚，只有一层滚动。
+    const roomy = (this.size?.height || 900) >= 560;
+
+    const head = h_flex()
+      .flex_none()
+      .min_h(52)
+      .px(20)
+      .py(10)
+      .gap(10)
+      .items_center()
+      .border_b_1()
+      .border_color(t.border)
+      .when(!this.wide(), (el) => el.child(iconButton("back", "chevron-left", "返回列表（Esc）", (_e, cx) => { this.selected = null; cx.notify(); }, t)))
+      .child(toggle(`on-${key}`, job.enabled !== false, job.enabled !== false ? "暂停（空格）" : "启用（空格）", (_e, cx) => this.toggleJob(item, cx), t))
+      .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child(job.name || job.id))
+      .children(
+        this.confirmDel === key
+          ? [
+              div().text_size(12).text_color(t.muted).child("连同执行记录一起删除？"),
+              button("del-no", "取消", (_e, cx) => { this.confirmDel = null; cx.notify(); }, t),
+              button("del-yes", "删除", (_e, cx) => this.remove(item, cx), t, { kind: "danger" }),
+            ]
+          : [
+              iconButton("dup", "copy", "复制成新任务", (_e, cx) => this.duplicate(item, cx), t),
+              iconButton("del", "trash", "删除", (_e, cx) => { this.confirmDel = key; cx.notify(); }, t, { danger: true }),
+              button("edit", "编辑", (_e, cx) => this.openForm({ edit: { ...job, _machine: src.machine } }, cx), t, { tip: "E" }),
+              button("run", running ? "执行中" : "立即执行", (_e, cx) => this.runNow(item, cx), t, { icon: "play", busy: running, tip: "R" }),
+            ]
+      );
+
+    const command = h_flex()
+      .flex_none()
+      .w_full()
+      .items_start()
+      .gap(6)
+      .pl(12)
+      .pr(6)
+      .py(6)
+      .rounded(8)
+      .bg(t.background)
+      .border_1()
+      .border_color(t.border)
+      .child(div().flex_1().min_w(0).py(5).whitespace_normal().max_h(118).overflow_hidden().text_size(12).text_color(t.foreground).when(a.type !== "prompt", (el) => el.font_family(mono)).child(what || "—"))
+      .child(iconButton("copy-cmd", this.copied === `cmd:${key}` ? "check" : "copy", this.copied === `cmd:${key}` ? "已复制" : "复制", (_e, cx) => this.copy(`cmd:${key}`, what || "", cx), t));
+
+    const runs = h_flex()
+      .flex_none()
+      .w_full()
+      .flex_wrap()
+      .gap(4)
+      .children(
+        hist.map((h) => {
+          const on = h === entry;
+          const color = h.status === "ok" ? t.done : h.status === "err" ? t.blocked : t.dim;
+          return h_flex()
+            .id(`run-${h.ts}`)
+            .h(24)
+            .px(8)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .text_size(11.5)
+            .bg(on ? t.selected : t.canvas)
+            .text_color(on ? t.foreground : t.muted)
+            .tooltip(`${fmtTime(h.ts)}，${h.status === "ok" ? "成功" : h.status === "err" ? "失败" : "跳过"}，用时 ${fmtDur(h.duration_ms)}${h.forced ? "，手动执行" : ""}`)
+            .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => { this.pickedRun[key] = h.ts; this.loadOutput(cx); cx.notify(); })
+            .child(div().size(6).rounded_full().bg(color))
+            .child(ago(h.ts));
+        })
+      );
+
+    const output = entry
+      ? v_flex()
+          .w_full()
+          .min_h(0)
+          .gap(8)
+          .when(roomy, (el) => el.flex_1())
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(8)
+              .items_center()
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(12)
+                  .text_color(entry.status === "err" ? t.blocked : t.muted)
+                  .child(`${entry.status === "err" ? "失败" : entry.status === "skip" ? "跳过" : "成功"}，${fmtTime(entry.ts)}，用时 ${fmtDur(entry.duration_ms)}${entry.forced ? "，手动执行" : ""}`)
+              )
+              .when(Boolean(report), (el) => el.child(button("report", "打开报告", () => this.openReport(report, job.name || "报告"), t, { icon: "external" })))
+              .when(Boolean(text), (el) =>
+                el.child(button("copy-out", this.copied === `out:${key}` ? "已复制" : "复制输出", (_e, cx) => this.copy(`out:${key}`, text, cx), t, { icon: this.copied === `out:${key}` ? "check" : "copy" }))
+              )
+          )
+          .when(Boolean(note), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.muted).child(note)))
+          .child(
+            div()
+              .id(`out-${key}-${entry.ts}`)
+              .w_full()
+              .when(roomy, (el) => el.flex_1().min_h(0).overflow_y_scrollbar())
+              .child(
+                div()
+                  .w_full()
+                  .text_size(12)
+                  .text_color(t.foreground)
+                  .font_family(mono)
+                  .child(shown ? TextView.markdown(`txt-${key}-${entry.ts}-${shown.length}`, `${fence}\n${shown}\n${fence}`).selectable() : div().text_color(t.muted).child("这次没有输出"))
+              )
+          )
+      : div().text_size(12.5).text_color(t.muted).child(running ? "正在执行，结果会显示在这里" : "还没跑过。点「立即执行」试一次，结果会显示在这里");
+
+    const body = v_flex()
+      .w_full()
+      .px(20)
+      .py(16)
+      .gap(16)
+      .child(this.facts(item, t))
+      .child(command)
+      .when(hist.length > 1, (el) => el.child(runs))
+      .child(output);
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .child(head)
+      .child(
+        roomy
+          ? body.flex_1().min_h(0)
+          : div().id("detail-scroll").flex_1().min_h(0).w_full().overflow_y_scrollbar().child(body)
+      );
+  }
+
+  logPane(t) {
+    const { machine, lines, loading, error } = this.log;
+    const mono = settings().font_family || "JetBrains Mono";
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .child(
+        h_flex()
+          .flex_none()
+          .h(52)
+          .px(20)
+          .gap(8)
+          .items_center()
+          .border_b_1()
+          .border_color(t.border)
+          .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(`${machineLabel(machine)}的引擎日志`))
+          .child(iconButton("log-refresh", "refresh", "刷新", (_e, cx) => { this.loadLog(cx); cx.notify(); }, t, { spinning: loading }))
+          .child(button("log-restart", this.restarting ? "重启中" : "重启引擎", (_e, cx) => this.restartEngine(machine, cx), t, { busy: Boolean(this.restarting) }))
+          .child(iconButton("log-close", "x", "关闭（Esc）", (_e, cx) => { this.log = null; cx.notify(); }, t))
       )
       .child(
         div()
-          .px(10)
-          .py(7)
-          .rounded(7)
-          .bg(t.background)
-          .border_1()
-          .border_color(t.border)
-          .font_family(mono)
-          .text_size(11.5)
-          .text_color(t.muted)
-          .whitespace_normal()
-          .child(
-            a.type === "prompt"
-              ? `hc send ${a.terminal}${a.if ? ` --if ${a.if}` : ""} ${JSON.stringify(a.text || "")}`
-              : a.type === "spawn"
-              ? `${(a.argv || []).join(" ")}${a.task ? `\n${a.task}` : ""}`
-              : a.cmd || ""
-          )
-      )
-      .child(
-        v_flex()
-          .gap(7)
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .children([
-                div()
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(t.muted)
-                  .child(hist.length ? `最近执行记录（${hist.length}）` : "暂无执行记录"),
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .when(Boolean(current), (el) =>
-                    el.child(
-                      div()
-                        .text_size(11)
-                        .text_color(t.dim)
-                        .child(
-                          `${fmtTime(current.ts)}${current.duration_ms != null ? ` · 耗时 ${fmtDur(current.duration_ms)}` : ""}${current.forced ? " · 手动" : ""}`
-                        )
-                    )
-                  )
-                  .when(Boolean(current?.msg), (el) =>
-                    el.child(
-                      h_flex()
-                        .id(`copy-out-${key}`)
-                        .h(22)
-                        .px(8)
-                        .gap(4)
-                        .items_center()
-                        .rounded(5)
-                        .bg(this.copiedKey === `out:${key}` ? t.selected : t.raised)
-                        .border_1()
-                        .border_color(this.copiedKey === `out:${key}` ? t.accent : t.border)
-                        .text_size(11)
-                        .text_color(this.copiedKey === `out:${key}` ? t.foreground : t.muted)
-                        .cursor_pointer()
-                        .tooltip("复制这次执行的完整输出")
-                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                        .on_click((_e, cx) => this.copyOutput(key, current, cx))
-                        .children([
-                          svg(ICON(this.copiedKey === `out:${key}` ? "check" : "copy")).size(11),
-                          this.copiedKey === `out:${key}` ? "已复制" : "复制输出",
-                        ])
-                    )
-                  )
-                  .when(Boolean(mdFile), (el) =>
-                    el.child(
-                      h_flex()
-                        .id(`open-md-${key}`)
-                        .h(22)
-                        .px(8)
-                        .gap(4)
-                        .items_center()
-                        .rounded(5)
-                        .bg(t.selected)
-                        .border_1()
-                        .border_color(t.accent)
-                        .text_size(11)
-                        .font_medium()
-                        .text_color(t.foreground)
-                        .cursor_pointer()
-                        .on_click(() => this.openMarkdownPreview(mdFile, job.name || "预览报告"))
-                        .children([svg(ICON("external")).size(11), "打开报告"])
-                    )
-                  ),
-              ])
-          )
-          .when(hist.length > 0, (el) =>
-            el.children([
-              h_flex()
-                .gap(5)
-                .overflow_x_scroll()
-                .children(
-                  hist.map((item, idx) => {
-                    const active = idx === selIdx;
-                    const c =
-                      item.status === "ok"
-                        ? t.done
-                        : item.status === "err"
-                        ? t.blocked
-                        : t.idle;
-                    return h_flex()
-                      .id(`run-${key}-${idx}`)
-                      .flex_none()
-                      .h(22)
-                      .px(8)
-                      .gap(5)
-                      .items_center()
-                      .rounded(5)
-                      .cursor_pointer()
-                      .border_1()
-                      .when(active, (e) => e.bg(t.selected).border_color(t.accent).text_color(t.foreground))
-                      .when(!active, (e) => e.bg(t.raised).border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover)))
-                      .on_click((_e, cx) => {
-                        this.selectedRun[key] = idx;
-                        cx.notify();
-                      })
-                      .children([
-                        div().size(6).rounded_full().bg(c),
-                        div().text_size(10.5).child(ago(item.ts)),
-                      ]);
-                  })
-                ),
-              div()
-                .id(`out-${key}`)
-                .w_full()
-                .h(Math.min(170, Math.max(44, ((current?.msg || "").split("\n").length + 1) * 16 + 22)))
-                .rounded(7)
-                .bg(t.background)
-                .border_1()
-                .border_color(current?.status === "err" ? t.blocked : t.border)
-                .overflow_y_scrollbar()
-                .mode("always")
-                .on_scroll_wheel((_e, cx) => cx.stop_propagation())
-                .child(
-                  v_flex()
-                    .w_full()
-                    .flex_none()
-                    .p(10)
-                    .child(
-                      div()
-                        .w_full()
-                        .font_family(mono)
-                        .text_size(11.5)
-                        .whitespace_normal()
-                        .text_color(current?.status === "err" ? t.blocked : current?.msg ? t.foreground : t.dim)
-                        .child(current?.msg || "（无标准输出）")
-                    )
-                ),
-            ])
-          )
-      );
-  }
-
-  jobCard(job, jstate, t) {
-    const key = this.uiKey(job);
-    const enabled = job.enabled !== false;
-    const status = jstate?.last_status;
-    const isRunning = Boolean(jstate?.running || this.pendingRun[key]);
-    const isExpanded = this.expanded.has(key);
-    const confirming = this.confirmDel?.key === key;
-    const meta = actionMeta(job.action);
-    const doneOnce = Boolean(jstate?.done && job.schedule?.at);
-
-    const railColor = isRunning
-      ? t.working
-      : status === "err"
-      ? t.blocked
-      : enabled
-      ? t.done
-      : t.border;
-
-    const statusColor =
-      status === "ok" ? t.done : status === "err" ? t.blocked : status === "skip" ? t.idle : t.dim;
-    const nextLabel = isRunning
-      ? "执行中…"
-      : !enabled
-      ? doneOnce
-        ? "已完成"
-        : "已暂停"
-      : jstate?.schedule_error
-      ? "规则异常"
-      : until(jstate?.next_run);
-
-    const toggleExpand = (_e, cx) => {
-      if (this.expanded.has(key)) this.expanded.delete(key);
-      else this.expanded.add(key);
-      cx.notify();
-    };
-
-    return h_flex()
-      .id(`job-${key}`)
-      .flex_none()
-      .rounded(11)
-      .bg(t.surface)
-      .border_1()
-      .border_color(isRunning ? t.working : isExpanded ? t.accent : t.border)
-      .shadow_xs()
-      .overflow_hidden()
-      .when(!enabled && !isRunning && !isExpanded, (el) => el.opacity(0.68))
-      // 左侧 3px 语义状态竖条
-      .child(div().w(3).flex_none().bg(railColor))
-      // 右侧卡片主体
-      .child(
-        v_flex()
+          .id("log-scroll")
           .flex_1()
-          .min_w(0)
-          .px(14)
-          .py(12)
+          .min_h(0)
+          .w_full()
+          .overflow_y_scrollbar()
           .child(
-            h_flex()
-              .gap(12)
-              .items_center()
-              .children([
-                // Switch
-                h_flex()
-                  .id(`tg-${key}`)
-                  .w(30)
-                  .h(17)
-                  .flex_none()
-                  .rounded_full()
-                  .items_center()
-                  .p(2)
-                  .cursor_pointer()
-                  .tooltip(enabled ? "点击暂停任务" : "点击启用任务")
-                  .bg(enabled ? t.accent : t.raised)
-                  .border_1()
-                  .border_color(enabled ? t.accent : t.border)
-                  .when(enabled, (e) => e.justify_end())
-                  .when(!enabled, (e) => e.justify_start())
-                  .on_click((_e, cx) => this.toggle(job, cx))
-                  .child(div().w(11).h(11).rounded_full().bg(enabled ? t.accent_foreground : t.dim)),
-                // 动作图标块
-                this.actionBadge(meta, enabled, t),
-                // 任务标题与摘要（点击展开/折叠）
-                v_flex()
-                  .id(`job-body-${key}`)
-                  .flex_1()
-                  .min_w(0)
-                  .gap(4)
-                  .cursor_pointer()
-                  .on_click(toggleExpand)
-                  .children([
-                    h_flex()
-                      .gap(7)
-                      .items_center()
-                      .children([
-                        div()
-                          .truncate()
-                          .font_semibold()
-                          .text_size(13.5)
-                          .text_color(enabled ? t.foreground : t.muted)
-                          .child(job.name || job.id),
-                        ...(job._machine
-                          ? [
-                              div()
-                                .id(`mach-${key}`)
-                                .px(6)
-                                .h(19)
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .rounded(5)
-                                .bg(t.raised)
-                                .border_1()
-                                .border_color(t.border)
-                                .text_size(10.5)
-                                .font_medium()
-                                .text_color(t.accent)
-                                .tooltip(`在这台电脑上执行：${job._machine}`)
-                                .child(job._machine),
-                            ]
-                          : []),
-                        div()
-                          .id(`sch-${key}`)
-                          .px(7)
-                          .h(19)
-                          .flex()
-                          .flex_none()
-                          .items_center()
-                          .rounded(5)
-                          .bg(t.raised)
-                          .text_size(11)
-                          .font_medium()
-                          .text_color(t.muted)
-                          .tooltip(schedRawTip(job.schedule))
-                          .child(schedText(job.schedule)),
-                        ...(job.notify
-                          ? [
-                              div()
-                                .id(`nt-icon-${key}`)
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .text_color(job.notify === "always" ? t.accent : t.dim)
-                                .tooltip(job.notify === "always" ? "每次执行都提醒" : "仅失败时提醒")
-                                .child(svg(ICON("bell")).size(12)),
-                            ]
-                          : []),
-                        ...(isRunning
-                          ? [
-                              h_flex()
-                                .gap(4)
-                                .flex_none()
-                                .items_center()
-                                .px(6)
-                                .h(19)
-                                .rounded(5)
-                                .bg(t.raised)
-                                .text_size(10.5)
-                                .text_color(t.working)
-                                .children([svg(ICON("spinner")).size(10.5).spin(900), "运行中"]),
-                            ]
-                          : []),
-                      ]),
-                    div()
-                      .truncate()
-                      .text_size(11.5)
-                      .text_color(t.dim)
-                      .child(meta.summary),
-                  ]),
-                // 下次执行
-                v_flex()
-                  .w(92)
-                  .flex_none()
-                  .gap(2)
-                  .items_end()
-                  .children([
-                    div().text_size(10).text_color(t.dim).child("下次执行"),
-                    div()
-                      .truncate()
-                      .text_size(12)
-                      .font_medium()
-                      .text_color(jstate?.schedule_error ? t.blocked : enabled ? t.foreground : t.dim)
-                      .child(nextLabel),
-                  ]),
-                // 柔和竖分隔
-                div().w(1).h(24).flex_none().bg(t.border),
-                // 上次执行
-                v_flex()
-                  .w(96)
-                  .flex_none()
-                  .gap(2)
-                  .items_end()
-                  .children([
-                    div().text_size(10).text_color(t.dim).child("上次结果"),
-                    h_flex()
-                      .gap(4)
-                      .items_center()
-                      .when(Boolean(this.statusIcon(status, t)), (el) => el.child(this.statusIcon(status, t)))
-                      .child(
-                        div()
-                          .truncate()
-                          .text_size(11.5)
-                          .text_color(statusColor)
-                          .child(
-                            status
-                              ? `${ago(jstate?.last_run)}${jstate?.last_duration_ms != null ? ` · ${fmtDur(jstate.last_duration_ms)}` : ""}`
-                              : "尚未运行"
-                          )
-                      ),
-                  ]),
-                // 操作组
-                h_flex()
-                  .pl(4)
-                  .gap(2)
-                  .flex_none()
-                  .items_center()
-                  .children([
-                    this.iconBtn(
-                      `run-${key}`,
-                      isRunning ? "spinner" : "play",
-                      isRunning ? "任务执行中" : "立即执行一次",
-                      (_e, cx) => {
-                        if (!isRunning) this.runNow(job, cx);
-                      },
-                      t,
-                      { spinning: isRunning, subtle: !isRunning }
-                    ),
-                    this.iconBtn(`edit-${key}`, "edit", "编辑任务", () => this.openForm(job), t, { subtle: true }),
-                    this.iconBtn(`dup-${key}`, "copy", "复制任务", (_e, cx) => this.duplicate(job, cx), t, { subtle: true }),
-                    confirming
-                      ? div()
-                          .id(`del-cfm-${key}`)
-                          .h(24)
-                          .px(8)
-                          .flex()
-                          .items_center()
-                          .rounded(5)
-                          .bg(t.blocked)
-                          .text_color("#ffffff")
-                          .text_size(11)
-                          .font_medium()
-                          .cursor_pointer()
-                          .on_click((_e, cx) => this.remove(job, cx))
-                          .child("确认删除")
-                      : this.iconBtn(
-                          `del-${key}`,
-                          "trash",
-                          "删除任务",
-                          (_e, cx) => {
-                            this.confirmDel = { key, until: Date.now() + 4000 };
-                            cx.notify();
-                          },
-                          t,
-                          { subtle: true }
-                        ),
-                    this.iconBtn(
-                      `exp-${key}`,
-                      isExpanded ? "chevron-down" : "chevron-right",
-                      isExpanded ? "收起详情" : "展开日志与详情",
-                      toggleExpand,
-                      t,
-                      { subtle: !isExpanded }
-                    ),
-                  ]),
-              ])
+            v_flex()
+              .w_full()
+              .px(20)
+              .py(14)
+              .gap(3)
+              .font_family(mono)
+              .text_size(12)
+              .children(
+                error
+                  ? [div().text_color(t.blocked).whitespace_normal().child(`读取失败：${error}`)]
+                  : lines.length
+                    ? [...lines].reverse().map((line, i) => div().id(`log-${i}`).whitespace_normal().text_color(/-> err|failed/.test(line) ? t.blocked : t.muted).child(line))
+                    : [div().text_color(t.muted).child(loading ? "读取中" : "还没有日志")]
+              )
           )
-          .when(!isExpanded && status === "err" && jstate?.last_msg, (el) =>
-            el.child(
-              h_flex()
-                .id(`err-bar-${key}`)
-                .mt(9)
-                .px(10)
-                .py(6)
-                .gap(6)
-                .items_center()
-                .rounded(7)
-                .bg(t.background)
-                .border_1()
-                .border_color(t.blocked)
-                .cursor_pointer()
-                .on_click(toggleExpand)
-                .children([
-                  svg(ICON("alert")).size(12.5).flex_none().text_color(t.blocked),
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .text_size(11.5)
-                    .text_color(t.blocked)
-                    .child(jstate.last_msg.replace(/\s+/g, " ")),
-                  div().flex_none().text_size(11).text_color(t.dim).child("查看详情 →"),
-                ])
-            )
-          )
-          .when(isExpanded, (el) => el.child(this.jobDetails(job, jstate, t)))
       );
   }
 
-  // ---- empty state with quick templates -----------------------------------
-
-  templateCard(id, icon, title, desc, preset, t) {
+  welcome(t) {
     return v_flex()
-      .id(id)
-      .flex_1()
-      .min_w(160)
-      .p(16)
-      .gap(8)
-      .rounded(11)
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
-      .shadow_xs()
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover).border_color(t.accent))
-      .on_click(() => this.openForm(null, preset))
-      .children([
-        h_flex()
-          .w(32)
-          .h(32)
-          .rounded(8)
-          .bg(t.raised)
-          .items_center()
-          .justify_center()
-          .text_color(t.accent)
-          .child(svg(ICON(icon)).size(15)),
-        div().font_semibold().text_size(13).text_color(t.foreground).child(title),
-        div().text_size(11.5).text_color(t.dim).whitespace_normal().child(desc),
-      ]);
-  }
-
-  emptyState(t) {
-    const cwd = activeCwd();
-    const firstAgent = agents()[0];
-    return v_flex()
-      .flex_1()
-      .min_h(0)
+      .size_full()
       .items_center()
       .justify_center()
-      .px(28)
-      .gap(20)
-      .children([
+      .p(24)
+      .child(
         v_flex()
-          .items_center()
-          .gap(8)
-          .children([
-            h_flex()
-              .w(50)
-              .h(50)
-              .rounded(14)
-              .bg(t.surface)
-              .border_1()
-              .border_color(t.border)
-              .shadow_xs()
-              .items_center()
-              .justify_center()
-              .text_color(t.accent)
-              .child(svg(ICON("clock")).size(24)),
-            div().font_semibold().text_size(15.5).text_color(t.foreground).child("还没有定时任务"),
-            div()
-              .text_size(12.5)
-              .text_color(t.muted)
-              .child("支持定时跑 Shell 命令、空闲时提醒 Agent、定时启动新 Agent，窗口关闭后依然在后台运行"),
-          ]),
-        h_flex()
           .w_full()
-          .max_w(640)
-          .gap(12)
-          .children([
-            this.templateCard(
-              "tpl-exec",
-              "terminal",
-              "定时 Shell 检查",
-              "按间隔或 Cron 自动跑测试、状态巡检或反思脚本",
-              {
-                name: "定时检查",
-                schedule: { every_min: 30 },
-                action: { type: "exec", cmd: "git status -s", cwd },
-                notify: "err",
-              },
-              t
-            ),
-            this.templateCard(
-              "tpl-prompt",
-              "message",
-              "提醒活跃 Agent",
-              "定时向指定终端发送指令，默认仅在空闲时触发",
-              {
-                name: "进度巡检",
-                schedule: { cron: "0 18 * * 1-5" },
-                action: {
-                  type: "prompt",
-                  terminal: firstAgent?.address || "",
-                  text: "总结一下今天完成的改动并检查是否有遗漏",
-                  if: "idle",
-                },
-                notify: "always",
-              },
-              t
-            ),
-            this.templateCard(
-              "tpl-spawn",
-              "sparkles",
-              "定时起新 Agent",
-              "到点自动打开新 Tab 启动 Agent 执行审查或巡检",
-              {
-                name: "夜间代码审查",
-                schedule: { cron: "0 22 * * *" },
-                action: {
-                  type: "spawn",
-                  argv: this.defaultAgent.split(/\s+/),
-                  task: "review 今天的 git diff 并列出潜在风险",
-                  folder: cwd,
-                  focus: false,
-                },
-                notify: "always",
-              },
-              t
-            ),
-          ]),
-      ]);
-  }
-
-  // ---- inline filter & search bar (aligned inside centered container) -----
-
-  filterToolbar(counts, t) {
-    return h_flex()
-      .flex_none()
-      .gap(10)
-      .items_center()
-      .justify_between()
-      .children([
-        h_flex()
-          .p(3)
-          .gap(2)
-          .rounded(8)
-          .bg(t.raised)
-          .children(
-            FILTERS.map((f) => {
-              const active = this.filter === f.id;
-              const n = counts[f.id] || 0;
-              const isErr = f.id === "err" && n > 0;
-              return h_flex()
-                .id(`flt-${f.id}`)
-                .h(25)
-                .px(10)
-                .gap(5)
-                .items_center()
-                .rounded(6)
-                .cursor_pointer()
-                .text_size(12)
-                .when(active, (e) => e.bg(t.surface).text_color(t.foreground).font_medium().shadow_xs())
-                .when(!active, (e) => e.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-                .on_click((_e, cx) => {
-                  this.filter = f.id;
-                  cx.notify();
-                })
-                .children([
-                  f.label,
-                  div()
-                    .text_size(11)
-                    .text_color(isErr ? t.blocked : active ? t.muted : t.dim)
-                    .child(`${n}`),
-                ]);
-            })
-          ),
-        h_flex()
-          .w(260)
-          .h(30)
-          .px(10)
-          .gap(6)
-          .items_center()
-          .rounded(8)
-          .bg(t.surface)
-          .border_1()
-          .border_color(this.searchFocused ? t.accent : t.border)
-          .children([
-            svg(ICON("search")).size(13).flex_none().text_color(this.searchFocused ? t.accent : t.dim),
-            Input.new(this.searchInput)
-              .flex_1()
-              .min_w(0)
-              .h_full()
-              .text_color(t.foreground)
-              .text_size(12),
-            ...(this.query
-              ? [
-                  h_flex()
-                    .id("search-clear")
-                    .w(18)
-                    .h(18)
-                    .rounded(4)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(t.dim)
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .on_click((_e, cx) => {
-                      this.searchInput.set_value("");
-                      this.query = "";
-                      cx.notify();
-                    })
-                    .child(svg(ICON("x")).size(11)),
-                ]
-              : []),
-          ]),
-      ]);
-  }
-
-  filteredJobs() {
-    return this.jobs.filter((j) => {
-      const enabled = j.enabled !== false;
-      const st = this.jobState(j);
-      if (this.filter === "enabled" && !enabled) return false;
-      if (this.filter === "paused" && enabled) return false;
-      if (this.filter === "err" && st?.last_status !== "err") return false;
-      if (this.query) {
-        const meta = actionMeta(j.action);
-        const hay = `${j.id} ${j.name || ""} ${machineLabel(j._machine)} ${schedText(j.schedule)} ${j.schedule?.cron || ""} ${meta.summary}`.toLowerCase();
-        if (!hay.includes(this.query)) return false;
-      }
-      return true;
-    });
+          .max_w(440)
+          .gap(14)
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child("到点自动做一件事"))
+          .child(
+            v_flex().w_full().rounded(10).border_1().border_color(t.border).overflow_hidden().children(
+              TEMPLATES.map(([icon, title, desc, preset], i) =>
+                h_flex()
+                  .id(`tpl-${i}`)
+                  .px(14)
+                  .py(12)
+                  .gap(12)
+                  .items_center()
+                  .cursor_pointer()
+                  .bg(t.surface)
+                  .when(i > 0, (el) => el.border_t_1().border_color(t.border))
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.openForm({ preset }, cx))
+                  .child(svg(ICON(icon)).size(16).flex_none().text_color(t.muted))
+                  .child(
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(2)
+                      .child(div().text_size(13).font_medium().text_color(t.foreground).child(title))
+                      .child(div().text_size(12).text_color(t.muted).child(desc))
+                  )
+                  .child(svg(ICON("chevron-right")).size(13).flex_none().text_color(t.dim))
+              )
+            )
+          )
+      );
   }
 
   render() {
     const t = theme();
-    if (this.isForm) return renderForm(this, t);
     if (this.isGuide) return renderGuideDialog(this, t);
-    if (this.isLogs) return this.renderLogsDialog(t);
-
-    const counts = {
-      all: this.jobs.length,
-      enabled: this.jobs.filter((j) => j.enabled !== false).length,
-      paused: this.jobs.filter((j) => j.enabled === false).length,
-      err: this.jobs.filter((j) => this.jobState(j)?.last_status === "err").length,
-    };
-    const visible = this.filteredJobs();
-
-    return v_flex()
+    const wide = this.wide();
+    const item = this.find(this.selected);
+    const empty = this.loaded && !this.all().length;
+    const right = this.form
+      ? renderForm(this, t)
+      : this.log
+        ? this.logPane(t)
+        : item
+          ? this.detailPane(item, t)
+          : wide
+            ? empty
+              ? this.welcome(t)
+              : div()
+            : null;
+    return h_flex()
       .id("root")
       .size_full()
+      .items_stretch()
       .bg(t.canvas)
-      // Clean top bar
-      .child(
-        h_flex()
-          .flex_none()
-          .items_center()
-          .gap(10)
-          .px(20)
-          .py(12)
-          .border_b_1()
-          .border_color(t.border)
-          .children([
-            h_flex()
-              .w(28)
-              .h(28)
-              .rounded(8)
-              .bg(t.surface)
-              .border_1()
-              .border_color(t.border)
-              .items_center()
-              .justify_center()
-              .text_color(t.accent)
-              .child(svg(ICON("clock")).size(15)),
-            div().font_semibold().text_size(15).text_color(t.foreground).child("Scheduler"),
-            this.enginePill(t),
-            ...this.machinePills(t),
-            div().flex_1(),
-            h_flex()
-              .id("open-guide")
-              .h(28)
-              .px(10)
-              .gap(5)
-              .items_center()
-              .rounded(7)
-              .bg(t.surface)
-              .border_1()
-              .border_color(t.border)
-              .text_size(11.5)
-              .text_color(t.muted)
-              .cursor_pointer()
-              .tooltip("查看内置 CLI 命令与 Agent 对话用法")
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click(() => this.openGuide())
-              .children([svg(ICON("book")).size(13).flex_none(), "命令速查"]),
-            this.iconBtn("open-logs", "file-text", "查看引擎日志", () => this.openLogs(), t),
-            this.iconBtn(
-              "restart-eng",
-              "refresh",
-              "重启调度引擎",
-              (_e, cx) => this.restartEngine(cx),
-              t,
-              { spinning: this.restarting }
-            ),
-            this.newJobButton(t, "add-job"),
-          ])
-      )
-      // Error banner
-      .when(Boolean(this.err || this.st?.engine?.jobs_error), (el) =>
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => this.onKey(e, cx))
+      .on_size_change((size, cx) => {
+        const z = settings().zoom || 1;
+        this.size = { width: size.width / z, height: size.height / z };
+        cx.notify();
+      })
+      .when(wide || !right, (el) =>
         el.child(
-          h_flex()
-            .flex_none()
-            .px(20)
-            .py(8)
-            .gap(8)
-            .items_center()
-            .bg(t.surface)
-            .border_b_1()
-            .border_color(t.blocked)
-            .children([
-              svg(ICON("alert")).size(14).text_color(t.blocked),
-              div()
-                .text_size(12)
-                .text_color(t.blocked)
-                .child(this.err || `引擎错误: ${this.st.engine.jobs_error}`),
-            ])
+          (wide
+            ? this.listPane(t).w(Math.round(Math.max(320, Math.min(440, (this.size?.width || 1200) * 0.34)))).flex_none().border_r_1().border_color(t.border)
+            : this.listPane(t).flex_1().min_w(0))
         )
       )
-      // Centered main workspace
-      .child(
-        this.jobs.length === 0
-          ? this.emptyState(t)
-          : div()
-              .id("sched-list-scroll")
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .overflow_y_scrollbar()
-              .child(
-                v_flex()
-                  .w_full()
-                  .max_w(980)
-                  .mx_auto()
-                  .px(28)
-                  .py(22)
-                  .gap(16)
-                  .child(this.overviewStrip(counts, t))
-                  .child(this.filterToolbar(counts, t))
-                  .child(
-                    visible.length === 0
-                      ? v_flex()
-                          .flex_none()
-                          .py(48)
-                          .items_center()
-                          .justify_center()
-                          .gap(8)
-                          .children([
-                            div().text_size(13).font_medium().text_color(t.muted).child("没有匹配的任务"),
-                            div()
-                              .id("clear-filters")
-                              .px(10)
-                              .h(26)
-                              .flex()
-                              .items_center()
-                              .rounded(6)
-                              .bg(t.surface)
-                              .border_1()
-                              .border_color(t.border)
-                              .text_size(11.5)
-                              .text_color(t.muted)
-                              .cursor_pointer()
-                              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                              .on_click((_e, cx) => {
-                                this.filter = "all";
-                                this.query = "";
-                                this.searchInput.set_value("");
-                                cx.notify();
-                              })
-                              .child("重置筛选"),
-                          ])
-                      : v_flex()
-                          .flex_none()
-                          .gap(10)
-                          .children(visible.map((j) => this.jobCard(j, this.jobState(j), t)))
-                  )
-              )
-      )
-      // Subtle footer
-      .child(
-        h_flex()
-          .flex_none()
-          .px(20)
-          .py(8)
-          .items_center()
-          .justify_between()
-          .border_t_1()
-          .border_color(t.border)
-          .text_size(11)
-          .text_color(t.dim)
-          .children([
-            div().child(`${tilde(JOBS())} · 每台电脑各自后台引擎运行，窗口关闭照跑`),
-            div().child("点击卡片展开运行历史与日志"),
-          ])
-      );
+      .when(Boolean(right), (el) => el.child(div().flex_1().min_w(0).h_full().child(right)));
   }
 }

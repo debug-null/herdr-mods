@@ -24,6 +24,8 @@ Job:
 
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -35,15 +37,32 @@ JOBS_FILE = os.path.join(DIR, "jobs.json")
 STATE_FILE = os.path.join(DIR, "state.json")
 LOG_FILE = os.path.join(DIR, "engine.log")
 RUNNOW_FILE = os.path.join(DIR, "run-now")
-ALERTS_FILE = os.path.join(DIR, "alerts")  # JSON lines the panel turns into toasts
+RUNS_DIR = os.path.join(DIR, "runs")  # full output of recent runs: <job>.<ms>.log
 
 TICK = 1.0
 HEARTBEAT_SAVE = 8.0
 LOG_CAP = 512 * 1024
 HISTORY_CAP = 12
-MSG_CAP = 2000
+MSG_CAP = 2000  # kept in state.json; the full text goes to runs/
+OUTPUT_CAP = 512 * 1024
 
-HC = os.environ.get("HC_BIN", "hc")
+
+def find_hc():
+    """herdr-core's CLI. Not every machine has an `hc` link, so try its other names too."""
+    for cand in (
+        os.environ.get("HC_BIN"),
+        shutil.which("hc"),
+        shutil.which("herdr-core"),
+        os.path.expanduser("~/.local/bin/hc"),
+        os.path.expanduser("~/.local/bin/herdr-core"),
+        os.path.expanduser("~/.local/share/herdr-core/current/Contents/MacOS/herdr-core"),
+    ):
+        if cand and os.path.exists(cand):
+            return cand
+    return "hc"
+
+
+HC = find_hc()
 APP = os.environ.get("HERDR_APP_BIN", "herdr-app")
 
 _lock = threading.RLock()
@@ -88,6 +107,31 @@ def save_state():
             log("state write failed: %s" % e)
 
 
+def restore_state():
+    """Carry run history over an engine restart. Runs missed while down are not caught up,
+    except one-shot jobs, which still fire late."""
+    try:
+        with open(STATE_FILE) as f:
+            jobs = json.load(f).get("jobs")
+    except (OSError, ValueError, AttributeError):
+        return
+    if not isinstance(jobs, dict):
+        return
+    now = time.time()
+    for jid, st in jobs.items():
+        if not isinstance(st, dict):
+            continue
+        st["running"] = False
+        st["running_since"] = None
+        try:
+            sched = json.loads(st.get("sched_key") or "{}")
+        except ValueError:
+            sched = {}
+        if "at" not in sched:
+            st["next_run"] = next_run({"schedule": sched}, st, now)
+        _state["jobs"][jid] = st
+
+
 def load_jobs():
     global _jobs, _jobs_mtime, _jobs_error
     if not os.path.exists(JOBS_FILE):
@@ -112,6 +156,7 @@ def load_jobs():
         live = {j["id"] for j in new_jobs}
         for stale in [k for k in _state["jobs"] if k not in live]:
             _state["jobs"].pop(stale, None)
+            prune_outputs(stale, set())
         log("loaded %d job(s)" % len(_jobs))
     except (OSError, ValueError) as e:
         _jobs_error = "jobs.json: %s" % e
@@ -213,22 +258,34 @@ def _cmd(args, timeout=None):
 
 
 def act_exec(a, job):
-    cmd = a["cmd"]
     cwd = os.path.expanduser(a.get("cwd") or "~")
     timeout = float(job.get("timeout_sec") or 600)
     try:
-        p = subprocess.run(
-            ["/bin/sh", "-c", cmd],
+        p = subprocess.Popen(
+            ["/bin/sh", "-c", a["cmd"]],
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        return p.returncode, (p.stdout or "") + (p.stderr or "")
-    except subprocess.TimeoutExpired:
-        return 124, "timeout after %ss" % timeout
     except OSError as e:
         return 127, str(e)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        # The whole group: a surviving grandchild would keep the pipe, and this job, open.
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        try:
+            out, _ = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            out = b""
+        text = out.decode("utf-8", "replace").rstrip()
+        return 124, (text + "\n" if text else "") + "timeout after %gs" % timeout
 
 
 def act_prompt(a, job):
@@ -289,24 +346,43 @@ def act_spawn(a, job):
     return 0, "spawned %s via hc" % tname
 
 
-def append_alert(job, status, out):
+def _run_prefix(jid):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", jid) + "."
+
+
+def save_output(jid, ts, out):
+    """Write a run's full output; returns its file name, or None when state.json holds it all."""
+    if len(out) <= MSG_CAP:
+        return None
+    name = "%s%d.log" % (_run_prefix(jid), int(ts * 1000))
     try:
-        with open(ALERTS_FILE, "a") as f:
-            f.write(json.dumps({
-                "id": job["id"],
-                "job": job.get("name") or job["id"],
-                "status": status,
-                "msg": (out or "").strip()[-400:],
-                "ts": time.time(),
-            }, ensure_ascii=False) + "\n")
+        os.makedirs(RUNS_DIR, exist_ok=True)
+        with open(os.path.join(RUNS_DIR, name), "w") as f:
+            f.write(out[-OUTPUT_CAP:])
+        return name
     except OSError as e:
-        log("alert write failed: %s" % e)
+        log("output write failed: %s" % e)
+        return None
+
+
+def prune_outputs(jid, keep):
+    prefix = _run_prefix(jid)
+    try:
+        names = os.listdir(RUNS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(prefix) and name not in keep:
+            try:
+                os.remove(os.path.join(RUNS_DIR, name))
+            except OSError:
+                pass
 
 
 def fire(job, forced=False):
     jid = job["id"]
     a = job.get("action", {})
-    started = time.time()
+    started = time.monotonic()  # stops while the computer sleeps
     try:
         if a.get("type") == "prompt":
             res = act_prompt(a, job)
@@ -319,19 +395,25 @@ def fire(job, forced=False):
         status, out = "err", "%s: %s" % (type(e).__name__, e)
 
     now = time.time()
-    duration_ms = max(0, int((now - started) * 1000))
-    trimmed = (out or "").strip()[-MSG_CAP:]
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    text = (out or "").strip()
+    trimmed = text[-MSG_CAP:]
+    output_file = save_output(jid, now, text)
 
     with _lock:
         st = _state["jobs"].setdefault(jid, {})
         hist = list(st.get("history") or [])
-        hist.insert(0, {
+        entry = {
             "ts": now,
             "duration_ms": duration_ms,
             "status": status,
             "msg": trimmed,
             "forced": bool(forced),
-        })
+        }
+        if output_file:
+            entry["output"] = output_file
+            entry["output_len"] = len(text)
+        hist = [entry] + hist[:HISTORY_CAP - 1]
         st.update({
             "running": False,
             "running_since": None,
@@ -340,7 +422,7 @@ def fire(job, forced=False):
             "last_status": status,
             "last_msg": trimmed[-400:],
             "run_count": st.get("run_count", 0) + 1,
-            "history": hist[:HISTORY_CAP],
+            "history": hist,
         })
         is_at = "at" in job.get("schedule", {})
         if is_at:
@@ -355,9 +437,7 @@ def fire(job, forced=False):
         else:
             st["next_run"] = next_run(job, st, now)
 
-    want = job.get("notify")
-    if want == "always" or (want == "err" and status == "err"):
-        append_alert(job, status, out)
+    prune_outputs(jid, {h.get("output") for h in hist})
     log("job %s -> %s (%dms)%s" % (
         jid, status, duration_ms,
         "" if status == "ok" else " (%s)" % (out or "").strip()[-120:],
@@ -456,6 +536,7 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     log("sched-engine started (dir %s, pid %d)" % (DIR, os.getpid()))
     with _lock:
+        restore_state()
         load_jobs()
     last_save = 0.0
     while not _stop:

@@ -34,7 +34,19 @@ herdr-sched enable <id>        # resume a paused job
 herdr-sched disable <id>       # pause a job
 herdr-sched rm <id>            # delete a job
 herdr-sched status             # engine heartbeat & running count (--json supported)
+herdr-sched logs <id> --full   # whole output (default: its last 2000 characters)
 ```
+
+## Another Computer
+
+Each computer has its own engine and job list. Add `--machine <name>` (names from `hc machine ls`) to any subcommand to act on that computer; its jobs keep running while this one sleeps.
+
+```bash
+herdr-sched add --machine mac-mini --name "磁盘巡检" --every 60 --cmd "df -h" --notify err
+herdr-sched ls --machine mac-mini
+```
+
+Commands, folders and terminal IDs are then that computer's own: write `t36`, not `mac-mini/t36`. `--self` and `--here` mean this computer and are rejected with `--machine`.
 
 ## Schedule Options (pick one)
 

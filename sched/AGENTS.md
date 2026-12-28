@@ -10,7 +10,8 @@ herdr-core 终端里（herdr-app 关了任务照跑；机器/core 重启后由�
 `engine.py` 常驻进程）。任务属于**哪台电脑的 jobs.json**，就由那台电脑的引擎执行
 （本机睡眠/关机时远端任务照跑）。面板（`mods/sched`）会聚合本机 + 所有已连接
 电脑（`hc machine ls`）的任务，列表里带机器徽标，操作自动路由到对应电脑；
-`mods/sched-entry` 负责保活各机引擎并把各机 alerts 转成 toast。
+`mods/sched-entry` 负责保活各机引擎，并对比各机 `state.json` 的 `last_run` 弹 toast
+（只读，每个窗口各自记住看到哪，互不抢）。`--self` / `--here` 指本机，不能和 `--machine` 同用。
 
 所有 CLI 子命令都支持 `--machine <name>`，把该命令转发到对应电脑执行
 （通过 `hc exec --on <name>`，远端需要已安装 herdr-mods）：
@@ -39,7 +40,8 @@ herdr-sched run <id>          # 立即触发（禁用状态也能跑）
 herdr-sched ls [--json]       # 任务 + 下次/上次运行 + 耗时
 herdr-sched logs <id> -n 5    # 最近运行历史与输出日志（支持 --json）
 herdr-sched enable|disable|rm <id>
-herdr-sched upsert --json JOB # 新增或替换整条任务（面板写远端任务用）
+herdr-sched logs <id> --full  # 完整输出（默认只有末尾 2000 字符）
+herdr-sched upsert --json JOB # 新增或替换整条任务；加 --new 则不覆盖，id 被占用时换新 id
 herdr-sched status [--json]   # 引擎心跳 + 运行中任务数
 ```
 
@@ -56,8 +58,10 @@ herdr-sched status [--json]   # 引擎心跳 + 运行中任务数
 - `state.json`（只读，引擎写）：
   - `engine.{pid,started_at,heartbeat,jobs_error,running}`
   - `jobs.<id>.{running,running_since,next_run,last_run,last_duration_ms,last_status,last_msg,run_count,history}`
-    其中 `history` 保留最近 12 次执行记录 `{ts,duration_ms,status,msg,forced}`。
-- `alerts`（引擎写，侧栏 `sched-entry` 消费）：notify 命中的 JSON 行。
+    其中 `history` 保留最近 12 次执行记录 `{ts,duration_ms,status,msg,forced}`；
+    输出超过 2000 字符时多出 `output`（`runs/` 下的文件名）和 `output_len`。引擎重启后历史保留。
+    `duration_ms` 不含电脑睡眠的时间。
+- `runs/`（只读，引擎写）：较长输出的全文，随 `history` 一起淘汰，单个最多 512K 字符。
 - `engine.log`：引擎日志。
 
 job 结构见 `engine.py` 顶部 docstring。同一 job 前次未跑完会跳过重叠触发。

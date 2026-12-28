@@ -1,46 +1,33 @@
 // helpers.js — Scheduler 工具函数：路径、时间格式化、Cron 解析说明、状态读写。
-import { appHome, exec, hc, machines, panes, readTextFile, spaces, writeTextFile } from "herdr";
+import { appHome, exec, readTextFile } from "herdr";
 
 export const DIR = () => `${appHome()}/sched`;
 export const REFLECT_DIR = () => `${appHome()}/reflections`;
-export const JOBS = () => `${DIR()}/jobs.json`;
-export const STATE = () => `${DIR()}/state.json`;
-export const RUNNOW = () => `${DIR()}/run-now`;
 export const LOGFILE = () => `${DIR()}/engine.log`;
-export const ENGINE = () => `${DIR()}/engine.py`;
-export const ENGINE_NAME = "sched-engine";
 export const ICON = (name) => `mods/sched/icons/${name}.svg`;
 
 export const tilde = (p) => (p ? p.replace(/^\/Users\/[^/]+/, "~") : "");
-
-export function activeCwd() {
-  const sp = spaces().find((s) => s.active);
-  if (!sp) return "";
-  const tabs = new Set((sp.tabs || []).map((t) => t.id));
-  const cwd = panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || sp.folder || "";
-  return tilde(cwd);
-}
 
 export function ago(ts) {
   if (!ts) return "—";
   const s = Math.max(0, Date.now() / 1000 - ts);
   if (s < 5) return "刚刚";
-  if (s < 60) return `${Math.floor(s)}秒前`;
-  if (s < 3600) return `${Math.floor(s / 60)}分前`;
-  if (s < 86400) return `${Math.floor(s / 3600)}时前`;
-  return `${Math.floor(s / 86400)}天前`;
+  if (s < 60) return `${Math.floor(s)} 秒前`;
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
 }
 
 export function until(ts) {
   if (!ts) return "—";
   const s = ts - Date.now() / 1000;
   if (s <= 0) return "即将执行";
-  if (s < 60) return `${Math.ceil(s)}秒后`;
-  if (s < 3600) return `${Math.ceil(s / 60)}分后`;
+  if (s < 60) return `${Math.ceil(s)} 秒后`;
+  if (s < 3600) return `${Math.ceil(s / 60)} 分钟后`;
   if (s < 86400) {
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
-    return m > 0 ? `${h}时${m}分后` : `${h}小时后`;
+    return m > 0 ? `${h} 小时 ${m} 分后` : `${h} 小时后`;
   }
   return new Date(ts * 1000).toLocaleString("zh-CN", {
     month: "numeric",
@@ -58,10 +45,14 @@ export function fmtTime(ts) {
 }
 
 export function fmtDur(ms) {
-  if (ms == null) return "";
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${(ms / 60000).toFixed(1)}m`;
+  if (ms == null) return "—";
+  if (ms < 1000) return `${ms} 毫秒`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${Number(sec.toFixed(1))} 秒`;
+  const min = Math.floor(sec / 60);
+  const rest = Math.round(sec % 60);
+  if (min < 60) return rest ? `${min} 分 ${rest} 秒` : `${min} 分钟`;
+  return min % 60 ? `${Math.floor(min / 60)} 小时 ${min % 60} 分` : `${min / 60} 小时`;
 }
 
 export function fmtLocalAt(date) {
@@ -88,17 +79,17 @@ export function schedText(s = {}) {
       if (/^\d+$/.test(min) && hr === "*" && dom === "*" && mon === "*" && dow === "*") {
         return min === "0" ? "每小时整点" : `每小时 :${pad2(min)}`;
       }
-      if (/^\d+$/.test(min) && /^\d+$/.test(hr) && dom === "*" && mon === "*") {
-        const tm = `${pad2(hr)}:${pad2(min)}`;
+      if (/^\d+$/.test(min) && /^\d+(,\d+)*$/.test(hr) && dom === "*" && mon === "*") {
+        const tm = hr.split(",").map((h) => `${pad2(h)}:${pad2(min)}`).join("、");
         if (dow === "*") return `每天 ${tm}`;
         if (dow === "1-5") return `工作日 ${tm}`;
         if (dow === "0,6" || dow === "6,0" || dow === "6,7") return `周末 ${tm}`;
-        if (/^\d$/.test(dow)) return `每${DOW_NAMES[Number(dow)]} ${tm}`;
+        if (/^\d(,\d)*$/.test(dow)) return `每${dow.split(",").map((d) => DOW_NAMES[Number(d)]).join("、")} ${tm}`;
       }
     }
-    return `cron · ${s.cron}`;
+    return `Cron ${s.cron}`;
   }
-  if (s.at) return `一次 · ${s.at.replace("T", " ")}`;
+  if (s.at) return `只一次，${s.at.replace("T", " ")}`;
   return "未配置";
 }
 
@@ -197,28 +188,6 @@ export function actionMeta(a = {}) {
   };
 }
 
-export async function saveJobsAtomic(mutate) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const old = await readTextFile(JOBS()).catch(() => null);
-    let data;
-    try {
-      data = JSON.parse(old || '{"jobs":[]}');
-      if (!Array.isArray(data.jobs)) data.jobs = [];
-    } catch {
-      data = { jobs: [] };
-    }
-    mutate(data.jobs);
-    const next = JSON.stringify(data, null, 2) + "\n";
-    try {
-      await writeTextFile(JOBS(), next, old);
-      return { ok: true, next, jobs: data.jobs };
-    } catch {
-      /* stale snapshot, retry */
-    }
-  }
-  return { ok: false };
-}
-
 export function cloneJobRecord(job) {
   const copy = JSON.parse(JSON.stringify(job));
   delete copy._machine;
@@ -228,83 +197,55 @@ export function cloneJobRecord(job) {
   return copy;
 }
 
-// ---- 多机（方案 B：每台电脑各自跑 engine.py + jobs.json） -------------------
+/** 在任务所属电脑上跑 herdr-sched；machine 为 null 时跑本机的。 */
+export async function schedCli(machine, args) {
+  const r = await exec(
+    "sh",
+    ["-c", '"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/sched/sched" "$@"', "herdr-sched", ...args],
+    { on: machine || null, timeout: 30000 },
+  ).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message || e) }));
+  return {
+    ok: r.code === 0,
+    out: (r.stdout || "").trim(),
+    error: (r.stderr || r.stdout || `退出码 ${r.code}`).trim().slice(0, 160),
+  };
+}
 
-/** 本机 + 已连接的远端电脑，每项 { name: null | "mac-mini", label, online }。 */
-export function machineOptions() {
-  const list = machines() || [];
-  return [
-    { name: null, label: "本机", online: true },
-    ...list
-      .filter((m) => m.name)
-      .map((m) => ({ name: m.name, label: m.name, online: m.layout === "ready" })),
-  ];
+/** 保存任务到目标电脑；换电脑时先写新的、再删旧的，删不掉就撤回，避免两边都跑。 */
+export async function saveJob(job, { target, source, isNew }) {
+  const moving = !isNew && target !== source;
+  const saved = await schedCli(target, ["upsert", "--json", JSON.stringify(job), ...(isNew || moving ? ["--new"] : [])]);
+  if (!saved.ok) return { error: `没能保存到${machineLabel(target)}：${saved.error}` };
+  if (!moving) return { id: saved.out };
+  const removed = await schedCli(source, ["rm", job.id]);
+  if (removed.ok) return { id: saved.out };
+  const undone = await schedCli(target, ["rm", saved.out]);
+  return {
+    error: undone.ok
+      ? `没能从${machineLabel(source)}移走，任务仍留在原处：${removed.error}`
+      : `任务现在${machineLabel(source)}和${machineLabel(target)}各有一份，请手动删掉一份：${removed.error}`,
+  };
+}
+
+/** 目录在目标电脑上是否存在（支持 ~）。返回错误文字或 null。 */
+export async function checkFolder(machine, folder) {
+  const r = await exec(
+    "sh",
+    ["-c", 'case "$1" in "~"|"~/"*) p="$HOME${1#"~"}";; *) p="$1";; esac; [ -d "$p" ]', "sh", folder],
+    { on: machine || null, timeout: 10000 },
+  ).catch((e) => ({ code: -1, stderr: String(e?.message || e) }));
+  if (r.code === 0) return null;
+  return r.code === 1 ? `${machineLabel(machine)}上没有这个目录` : `无法检查目录：${(r.stderr || "").slice(0, 100)}`;
+}
+
+/** 某次执行的完整输出（state.json 里只有末尾 2000 字符）。读不到返回 null。 */
+export async function readRunOutput(machine, name) {
+  if (!/^[\w.-]+$/.test(name)) return null;
+  if (!machine) return readTextFile(`${DIR()}/runs/${name}`).catch(() => null);
+  const r = await exec("sh", ["-c", 'cat "$HOME/.config/herdr-app/sched/runs/$1"', "sh", name], { on: machine }).catch(() => null);
+  return r?.code === 0 ? r.stdout : null;
 }
 
 export function machineLabel(machine) {
   return machine || "本机";
-}
-
-/** 读远端 appHome 下的相对路径文件（如 "sched/jobs.json"），读不到返回 null。 */
-export async function readRemoteText(machine, rel) {
-  const r = await exec("sh", ["-c", `cat "$HOME/.config/herdr-app/${rel}" 2>/dev/null`], {
-    on: machine,
-    timeout: 15000,
-  }).catch(() => null);
-  if (!r || r.code !== 0) return null;
-  return r.stdout || "";
-}
-
-/** 在远端执行 herdr-sched 子命令（远端 ~/.local/bin/herdr-sched）。 */
-export async function remoteSched(machine, args) {
-  const r = await exec(
-    "sh",
-    ["-c", '"$HOME/.local/bin/herdr-sched" "$@"', "herdr-sched", ...args],
-    { on: machine, timeout: 30000 },
-  ).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message || e) }));
-  return {
-    ok: r.code === 0,
-    code: r.code,
-    stdout: (r.stdout || "").trim(),
-    stderr: (r.stderr || "").trim(),
-  };
-}
-
-export async function upsertJobRemote(machine, job) {
-  return remoteSched(machine, ["upsert", "--json", JSON.stringify(job)]);
-}
-
-/** 原子取走远端 alerts 文件内容（rename 后再读，避免和引擎追加竞争）。 */
-export async function drainRemoteAlerts(machine) {
-  const r = await exec(
-    "sh",
-    ["-c", 'd="$HOME/.config/herdr-app/sched/alerts"; t="$d.drain.$$"; if mv "$d" "$t" 2>/dev/null; then cat "$t"; rm -f "$t"; fi'],
-    { on: machine, timeout: 15000 },
-  ).catch(() => null);
-  return r && r.code === 0 ? r.stdout || "" : "";
-}
-
-const remoteStartAt = {};
-
-/** 远端 engine 心跳失效时，通过 herdr-core 在远端拉起常驻 sched-engine 终端。 */
-export async function ensureRemoteEngine(machine, alive) {
-  if (!machine || alive) return false;
-  const now = Date.now();
-  if (now - (remoteStartAt[machine] || 0) < 15000) return false;
-  remoteStartAt[machine] = now;
-  const g = await hc(["get", `${machine}/${ENGINE_NAME}`, "--json"]).catch(() => null);
-  if (g && g.code === 0) {
-    try {
-      const t = JSON.parse(g.stdout);
-      if (t.state === "live") return true;
-      if (t.address) await hc(["rm", t.address]).catch(() => null);
-    } catch {}
-  }
-  const r = await hc([
-    "run", "--bg", "--on", machine,
-    "--name", ENGINE_NAME,
-    "--label", "herdr.sched=engine",
-    "--", "sh", "-c", 'cd "$HOME/.config/herdr-app/sched" && exec python3 engine.py',
-  ]).catch(() => null);
-  return Boolean(r && r.code === 0);
 }

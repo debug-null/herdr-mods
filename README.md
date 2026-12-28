@@ -12,7 +12,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 |---|---|---|
 | `mods/bots` | **常驻个人 Bot 系统（终端原生）**：一个 Bot = 固定名字 + `SOUL.md` / `MEMORY.md` + 一个跑 Agent CLI（OpenCode / Claude / Devin / OMP / Codex / Pi）的主终端，cwd 即 Bot 家目录 `~/.config/herdr-app/bots/<id>/`，自动加载托管的 `AGENTS.md` / `CLAUDE.md`（人设 + 记忆 + 同事名单）；左栏一处列出所有 Bot、实时状态与各自支线，`⌘⇧M` 打开最该处理的 Bot，关掉再开自动接回原会话；悬停行内齿轮打开右侧设置页（协作：派支线到项目目录 / 问同事 Bot · 人设：`SOUL.md` 编辑 · 记忆：`MEMORY.md` 事实增删 · 设置：吉祥物头像 / 换 Agent / 删除）；Bot 间 `ask` / `reply` / `spawn` / `report` 协作目前仅本机 | 左侧栏最上方 `Bots` · `⌘⇧M` |
 | `mods/board` + `mods/board-entry` | **5 列项目看板（Trello 风格）**：灵感池 → 待开发 → 进行中 → 待验收 → 已完成；支持 GPU 弹簧物理拖拽跨列与排序、宽/半屏(3+2 网格)/窄屏自适应、行内回车极速建卡、实时同步活跃 Agent 会话、一键「立即/定时派给 Agent」 | 左侧栏顶部 `Board` · `⌘⇧K` 打开 · `⌘⇧I` 全局闪记 |
-| `mods/sched` + `mods/sched-entry` | **后台定时任务系统**：常驻 `herdr-core` 引擎（关窗照跑）、支持 Shell / 发消息 / 启动新 Agent、12 条运行历史与输出查看、内置命令速查弹窗、常驻侧栏 Toast 告警 | 左侧栏底部 `定时` · `⌘⇧J` |
+| `mods/sched` + `mods/sched-entry` | **后台定时任务**：到点运行命令、给 Agent 发消息或启动新 Agent；可选在哪台已连接的电脑上执行，每台电脑各有常驻引擎（关窗照跑）；左侧按电脑分组的任务列表，右侧看最近 12 次执行的完整输出、直接编辑；失败时弹提醒。快捷键：`↑↓` 选择、`R` 执行、`E` 编辑、`N` 新建、空格启停、`/` 搜索 | 左侧栏底部时钟图标 · `⌘⇧J` |
 | `mods/mobile-relay` + `mods/mobile-relay-entry` | **Mobile Relay 状态与启动器**：与 `定时` 并排收紧在左侧栏底部一行 | 左侧栏底部 `Relay` |
 | `mods/status-pro` | **增强底部状态栏**：macOS Dock 未回复红点 (`setBadge`) + 动态窗口标题 + 一键换肤浮窗 + 极简番茄专注计时器 + 指令库/快捷键入口 | 窗口底部状态栏 |
 | `mods/prompts` | **高频 Prompt 指令库**：Raycast 风格搜索、分类筛选、键盘 `↑↓ + ↵` 一键发送给当前聚焦 Agent、增删改置顶（持久化 `prompts.json`） | `⌘⇧Y` · 状态栏 `指令库` |
@@ -40,7 +40,7 @@ Previously published alone: [`herdr-open-in-editor`](https://github.com/debug-nu
 
 ### 后台引擎、CLI 与 Agent Skills
 
-- `herdr-sched`（`sched/sched` + `sched/engine.py`）：定时任务 CLI + 后台调度引擎
+- `herdr-sched`（`sched/sched` + `sched/engine.py`）：定时任务 CLI + 后台调度引擎，`--machine <名称>` 操作另一台电脑
 - `herdr-board`（`board/board`）：项目看板 CLI
 - `herdr-archive`（`archive/archive` + `archive/db.py` + `archive/resolve.py`）：跨机确定性会话归档与生命周期 CLI（SQLite WAL）
 - `herdr-bot`（`bots/bot` + `bots/collab.py` + `bots/db.py` + `bots/templates.py`）：常驻个人 Bot 的人设记忆管理与协作 CLI（问同事 / 派支线 / 回报）

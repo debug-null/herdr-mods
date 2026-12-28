@@ -3,84 +3,24 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import {
-  appHome,
   checking,
-  exec,
-  hc,
   layout,
-  machines,
   nextCommand,
   notify,
   panes,
   playSound,
-  readTextFile,
+  props,
   run,
   setShared,
   shared,
   spaces,
   theme,
-  writeTextFile,
-  props,
+  window,
 } from "herdr";
+import { newAlerts } from "./logic.js";
+import { ensureEngine, readSources } from "./sources.js";
 
-// ---- 多机定时（方案 B：每台电脑各自跑 engine.py + jobs.json） --------------
-
-function machineOptions() {
-  const list = machines() || [];
-  return [
-    { name: null, online: true },
-    ...list.filter((m) => m.name).map((m) => ({ name: m.name, online: m.layout === "ready" })),
-  ];
-}
-
-async function readRemoteText(machine, rel) {
-  const r = await exec("sh", ["-c", `cat "$HOME/.config/herdr-app/${rel}" 2>/dev/null`], {
-    on: machine,
-    timeout: 15000,
-  }).catch(() => null);
-  if (!r || r.code !== 0) return null;
-  return r.stdout || "";
-}
-
-async function drainRemoteAlerts(machine) {
-  const r = await exec(
-    "sh",
-    ["-c", 'd="$HOME/.config/herdr-app/sched/alerts"; t="$d.drain.$$"; if mv "$d" "$t" 2>/dev/null; then cat "$t"; rm -f "$t"; fi'],
-    { on: machine, timeout: 15000 },
-  ).catch(() => null);
-  return r && r.code === 0 ? r.stdout || "" : "";
-}
-
-const remoteStartAt = {};
-
-async function ensureRemoteEngine(machine, alive) {
-  if (!machine || alive) return false;
-  const now = Date.now();
-  if (now - (remoteStartAt[machine] || 0) < 15000) return false;
-  remoteStartAt[machine] = now;
-  const g = await hc(["get", `${machine}/${ENGINE_NAME}`, "--json"]).catch(() => null);
-  if (g && g.code === 0) {
-    try {
-      const t = JSON.parse(g.stdout);
-      if (t.state === "live") return true;
-      if (t.address) await hc(["rm", t.address]).catch(() => null);
-    } catch {}
-  }
-  const r = await hc([
-    "run", "--bg", "--on", machine,
-    "--name", ENGINE_NAME,
-    "--label", "herdr.sched=engine",
-    "--", "sh", "-c", 'cd "$HOME/.config/herdr-app/sched" && exec python3 engine.py',
-  ]).catch(() => null);
-  return Boolean(r && r.code === 0);
-}
-
-const DIR = () => `${appHome()}/sched`;
-const JOBS = () => `${DIR()}/jobs.json`;
-const STATE = () => `${DIR()}/state.json`;
-const ALERTS = () => `${DIR()}/alerts`;
-const ENGINE = () => `${DIR()}/engine.py`;
-const ENGINE_NAME = "sched-engine";
+const SEEN_KEY = "sched.seen";
 const ICON = (name) => `mods/sched-entry/icons/${name}.svg`;
 
 function findNode(node, id) {
@@ -105,17 +45,26 @@ function schedTarget() {
 
 export default class SchedEntry extends View {
   init(_p, cx) {
+    this.sources = [];
     this.alive = false;
     this.enabledCount = 0;
     this.totalCount = 0;
     this.runningCount = 0;
     this.errorCount = 0;
     this.busy = false;
-    this.starting = false;
-    this.lastProbe = 0;
+    this.polledAt = 0;
     if (checking()) return;
+    try {
+      this.seen = JSON.parse(localStorage.getItem(SEEN_KEY) || "{}");
+    } catch {
+      this.seen = {};
+    }
     this.poll(cx);
-    cx.timer.every(5000, (cx) => this.poll(cx));
+    cx.timer.every(5000, (cx) => {
+      // 窗口看不见时放慢：只为了告警和保活。
+      const gap = window()?.visible === false ? 30000 : 10000;
+      if (Date.now() - this.polledAt >= gap - 500) this.poll(cx);
+    });
     cx.spawn(async () => {
       for (;;) {
         const cmd = await nextCommand();
@@ -127,80 +76,31 @@ export default class SchedEntry extends View {
   poll(cx) {
     if (this.busy) return;
     this.busy = true;
+    this.polledAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        const opts = machineOptions();
-        const reads = await Promise.all(
-          opts.map(async (m) => {
-            if (!m.name) {
-              const [jobsRaw, stateRaw] = await Promise.all([
-                readTextFile(JOBS()).catch(() => null),
-                readTextFile(STATE()).catch(() => null),
-              ]);
-              return { machine: null, online: true, jobsRaw, stateRaw };
-            }
-            if (!m.online) return { machine: m.name, online: false, jobsRaw: null, stateRaw: null };
-            const [jobsRaw, stateRaw] = await Promise.all([
-              readRemoteText(m.name, "sched/jobs.json"),
-              readRemoteText(m.name, "sched/state.json"),
-            ]);
-            return { machine: m.name, online: true, jobsRaw, stateRaw };
-          })
-        );
-
-        let alive = false;
-        let runningCount = 0;
-        let errorCount = 0;
-        let enabledCount = 0;
-        let totalCount = 0;
-        for (const r of reads) {
-          let srcSt = {};
-          try {
-            srcSt = JSON.parse(r.stateRaw || "{}");
-          } catch {}
-          const hb = srcSt?.engine?.heartbeat;
-          const srcAlive = hb ? Date.now() / 1000 - hb < 22 : false;
-          if (!r.machine) alive = srcAlive;
-          if (Array.isArray(srcSt?.engine?.running)) runningCount += srcSt.engine.running.length;
-          try {
-            const jobs = JSON.parse(r.jobsRaw || "{}").jobs || [];
-            totalCount += jobs.length;
-            for (const j of jobs) {
-              if (j.enabled !== false) enabledCount++;
-              if (srcSt?.jobs?.[j.id]?.last_status === "err" && j.enabled !== false) errorCount++;
-            }
-          } catch {}
-          if (r.machine && r.online && !srcAlive) ensureRemoteEngine(r.machine, false);
+        this.sources = await readSources(this.sources);
+        const { alerts, seen } = newAlerts(this.sources, this.seen);
+        const seenRaw = JSON.stringify(seen);
+        if (seenRaw !== JSON.stringify(this.seen)) {
+          this.seen = seen;
+          localStorage.setItem(SEEN_KEY, seenRaw);
         }
+        this.announce(alerts);
+        for (const s of this.sources) if (s.online && !s.error && !s.alive) ensureEngine(s.machine);
 
-        await this.drainAlerts();
-        for (const r of reads) {
-          if (!r.machine || !r.online) continue;
-          const raw = await drainRemoteAlerts(r.machine);
-          if (raw) this.consumeAlerts(raw);
+        const next = { alive: Boolean(this.sources[0]?.alive), enabledCount: 0, totalCount: 0, runningCount: 0, errorCount: 0 };
+        for (const s of this.sources) {
+          next.totalCount += s.jobs.length;
+          next.runningCount += s.st.engine?.running?.length || 0;
+          for (const j of s.jobs) {
+            if (j.enabled === false) continue;
+            next.enabledCount++;
+            if (s.st.jobs?.[j.id]?.last_status === "err") next.errorCount++;
+          }
         }
-
-        // 心跳失联时每 15s 最多探测并拉起一次引擎，避免频繁调用 hc
-        const now = Date.now();
-        if (!alive && now - this.lastProbe > 15000) {
-          this.lastProbe = now;
-          const ok = await this.probeEngine();
-          if (ok) alive = true;
-          else this.startEngine(cx);
-        }
-
-        if (
-          alive !== this.alive ||
-          enabledCount !== this.enabledCount ||
-          totalCount !== this.totalCount ||
-          runningCount !== this.runningCount ||
-          errorCount !== this.errorCount
-        ) {
-          this.alive = alive;
-          this.enabledCount = enabledCount;
-          this.totalCount = totalCount;
-          this.runningCount = runningCount;
-          this.errorCount = errorCount;
+        if (Object.keys(next).some((k) => next[k] !== this[k])) {
+          Object.assign(this, next);
           cx.notify();
         }
       } finally {
@@ -209,79 +109,30 @@ export default class SchedEntry extends View {
     });
   }
 
-  async drainAlerts() {
-    const raw = await readTextFile(ALERTS()).catch(() => null);
-    if (!raw || !raw.trim()) return;
-    const cleared = await writeTextFile(ALERTS(), "", raw)
-      .then(() => true)
-      .catch(() => false);
-    if (!cleared) return;
-    this.consumeAlerts(raw);
-  }
-
-  consumeAlerts(raw) {
-    const pushed = [];
-    for (const line of raw.split("\n").filter(Boolean)) {
-      try {
-        const a = JSON.parse(line);
-        const isErr = a.status === "err";
-        pushed.push({
-          id: a.id,
-          job: a.job,
-          status: a.status,
-          msg: a.msg || (isErr ? "执行失败" : "执行完成"),
-          ts: a.ts || Date.now() / 1000,
-          seq: Date.now() + pushed.length,
-        });
-        notify({
-          title: `定时任务 · ${a.job}`,
-          body: a.msg || (isErr ? "执行失败" : "执行完成"),
-          level: isErr ? "error" : "success",
-          action: { name: "sched-entry.open" },
-        });
-        if (isErr) playSound("blocked");
-        else playSound("done");
-      } catch {}
-    }
-    if (pushed.length) {
-      const prev = Array.isArray(shared("notifications.push")) ? shared("notifications.push") : [];
-      setShared("notifications.push", [...prev, ...pushed].slice(-30));
-    }
-  }
-
-  async probeEngine() {
-    const r = await hc(["get", ENGINE_NAME, "--json"]).catch(() => null);
-    if (!r || r.code !== 0) return false;
-    try {
-      const t = JSON.parse(r.stdout);
-      const live = t.state === "live";
-      const mine =
-        (t.argv || []).join(" ").includes("engine.py") ||
-        (t.foreground?.argv || []).join(" ").includes("engine.py") ||
-        (t.labels || {})["herdr.sched"] === "engine";
-      if (live && mine) return true;
-      if (!live) await hc(["rm", ENGINE_NAME]).catch(() => {});
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
-  startEngine(cx) {
-    if (this.starting) return;
-    this.starting = true;
-    cx.spawn(async () => {
-      try {
-        await hc([
-          "run", "--bg", "--name", ENGINE_NAME,
-          "--label", "herdr.sched=engine",
-          "--cwd", DIR(),
-          "--", "python3", ENGINE(),
-        ]).catch(() => null);
-      } finally {
-        this.starting = false;
-      }
+  announce(alerts) {
+    if (!alerts.length) return;
+    const pushed = alerts.map((a, i) => {
+      const isErr = a.status === "err";
+      const where = a.machine ? `（${a.machine}）` : "";
+      const msg = a.msg || (isErr ? "执行失败" : "执行完成");
+      notify({
+        title: `定时任务 · ${a.job}${where}`,
+        body: msg.slice(-300),
+        level: isErr ? "error" : "success",
+        action: { name: "sched-entry.open" },
+      });
+      return {
+        id: a.machine ? `${a.machine}/${a.id}` : a.id,
+        job: `${a.job}${where}`,
+        status: a.status,
+        msg,
+        ts: a.ts,
+        seq: Date.now() + i,
+      };
     });
+    playSound(alerts.some((a) => a.status === "err") ? "blocked" : "done");
+    const prev = Array.isArray(shared("notifications.push")) ? shared("notifications.push") : [];
+    setShared("notifications.push", [...prev, ...pushed].slice(-30));
   }
 
   open() {

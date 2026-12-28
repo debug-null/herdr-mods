@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -46,7 +47,7 @@ DIGEST_DIR = os.path.join(BASE_DIR, "digests")
 PROMPT_FILE = os.path.join(BASE_DIR, "prompt.md")
 LOCAL_HISTORY = os.path.expanduser("~/.config/herdr-app/mods/history/history.py")
 BOARD_TASKS_FILE = os.path.expanduser("~/.config/herdr-app/board/tasks.json")
-HC = os.environ.get("HC_BIN", "hc")
+HC = os.environ.get("HC_BIN") or shutil.which("hc") or shutil.which("herdr-core") or "hc"
 APP = os.environ.get("HERDR_APP_BIN", "herdr-app")
 CLAUDE = os.environ.get("CLAUDE_BIN", "claude")
 
@@ -112,8 +113,9 @@ def clip(text, n):
 
 
 def connected_machines():
-    rc, out, _ = run_cmd([HC, "machine", "ls"], timeout=10)
+    rc, out, err = run_cmd([HC, "machine", "ls"], timeout=10)
     if rc != 0:
+        print(f"warning: remote machines skipped, `hc machine ls` failed: {err.strip()}", file=sys.stderr)
         return []
     try:
         data = json.loads(out)
