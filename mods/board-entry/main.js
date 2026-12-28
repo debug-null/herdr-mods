@@ -6,7 +6,6 @@ import {
   agents,
   appHome,
   checking,
-  focused,
   layout,
   nextCommand,
   openOverlay,
@@ -31,6 +30,14 @@ function findNode(node, id) {
 }
 
 const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+
+function boardTarget() {
+  const pane = panes().find((p) => p.mod === "board");
+  if (!pane) return null;
+  const owner = spaces().find((s) => (s.tabs || []).some((t) => t.id === pane.tab));
+  const tab = owner?.tabs?.find((t) => t.id === pane.tab);
+  return { pane, owner, shown: Boolean(owner?.active && tab?.active) };
+}
 
 export default class BoardEntry extends View {
   init(_p, cx) {
@@ -82,22 +89,25 @@ export default class BoardEntry extends View {
   }
 
   open() {
-    const allPanes = panes();
-    const pane = allPanes.find((p) => p.mod === "board");
-    if (pane) {
-      const owner = spaces().find((s) => (s.tabs || []).some((t) => t.id === pane.tab));
-      if (owner && !owner.active) run("space.select", { id: owner.id });
-      run("tab.select", { id: pane.tab });
+    const target = boardTarget();
+    if (target) {
+      if (target.owner && !target.owner.active) run("space.select", { id: target.owner.id });
+      run("tab.select", { id: target.pane.tab });
     } else {
       run("tab.new", { name: "Board", mod: "board" });
     }
   }
 
+  toggle() {
+    const target = boardTarget();
+    if (target?.shown) run("pane.close", { pane: target.pane.pane });
+    else this.open();
+  }
+
   render() {
     const t = theme();
     const collapsed = narrow();
-    const activeTabId = focused()?.tab;
-    const active = panes().some((p) => p.mod === "board" && p.tab === activeTabId);
+    const active = Boolean(boardTarget()?.shown);
 
     const live = agents();
     const blockedCount = live.filter((a) => a.status === "blocked").length;
@@ -131,7 +141,7 @@ export default class BoardEntry extends View {
           .tooltip("看板  ⌘⇧K")
           .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
           .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .on_click(() => this.open())
+          .on_click(() => this.toggle())
           .child(svg(ICON("kanban")).size(15))
           .when(Boolean(null), (el) => el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg(t.dim))),
       );
@@ -158,7 +168,7 @@ export default class BoardEntry extends View {
           .when(!collapsed, (el) => el.flex_1().px(8).gap(9).tooltip(tip))
           .when(active, (el) => el.bg(t.selected).text_color(t.foreground).font_medium())
           .when(!active, (el) => el.text_color(t.foreground).hover((s) => s.bg(t.hover)))
-          .on_click(() => this.open())
+          .on_click(() => this.toggle())
           .child(svg(ICON("kanban")).size(14.5).flex_none().text_color(active ? t.accent : t.muted))
           .when(!collapsed, (el) =>
             el.children([

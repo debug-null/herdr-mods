@@ -1,7 +1,7 @@
 // Mobile Relay Entry — 侧栏入口：点击打开/聚焦 Herdr Mobile 面板 tab。
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, focused, layout, panes, props, run, spaces, theme } from "herdr";
+import { checking, layout, panes, props, run, spaces, theme } from "herdr";
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -13,6 +13,14 @@ function findNode(node, id) {
 }
 
 const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 210;
+
+function relayTarget() {
+  const pane = panes().find((p) => p.mod === "mobile-relay");
+  if (!pane) return null;
+  const owner = spaces().find((s) => (s.tabs || []).some((t) => t.id === pane.tab));
+  const tab = owner?.tabs?.find((t) => t.id === pane.tab);
+  return { pane, owner, shown: Boolean(owner?.active && tab?.active) };
+}
 
 export default class MobileRelayEntry extends View {
   init(_p, cx) {
@@ -52,21 +60,25 @@ export default class MobileRelayEntry extends View {
   }
 
   open() {
-    const pane = panes().find((p) => p.mod === "mobile-relay");
-    if (pane) {
-      const owner = spaces().find((s) => (s.tabs || []).some((t) => t.id === pane.tab));
-      if (owner && !owner.active) run("space.select", { id: owner.id });
-      run("tab.select", { id: pane.tab });
+    const target = relayTarget();
+    if (target) {
+      if (target.owner && !target.owner.active) run("space.select", { id: target.owner.id });
+      run("tab.select", { id: target.pane.tab });
     } else {
       run("tab.new", { name: "手机连接", mod: "mobile-relay" });
     }
   }
 
+  toggle() {
+    const target = relayTarget();
+    if (target?.shown) run("pane.close", { pane: target.pane.pane });
+    else this.open();
+  }
+
   render() {
     const t = theme();
     const collapsed = narrow();
-    const activeTabId = focused()?.tab;
-    const active = panes().some((p) => p.mod === "mobile-relay" && p.tab === activeTabId);
+    const active = Boolean(relayTarget()?.shown);
 
     const statusInfo = !this.running
       ? { color: t.dim, label: "离线", tip: "手机连接 · 未运行" }
@@ -90,7 +102,7 @@ export default class MobileRelayEntry extends View {
           .tooltip(statusInfo.tip)
           .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
           .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .on_click(() => this.open())
+          .on_click(() => this.toggle())
           .child(svg("mods/mobile-relay-entry/phone.svg").size(15))
           .when(this.running, (el) =>
             el.child(div().absolute().top(4).right(4).size(6).rounded(3).bg(statusInfo.color)),
@@ -129,7 +141,7 @@ export default class MobileRelayEntry extends View {
               .text_color(t.muted)
               .hover((s) => s.bg(t.hover).text_color(t.foreground)),
           )
-          .on_click(() => this.open())
+          .on_click(() => this.toggle())
           .child(div().size(6).flex_none().rounded_full().bg(statusInfo.color))
           .when(!collapsed, (el) =>
             el.children([

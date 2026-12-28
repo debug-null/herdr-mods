@@ -351,6 +351,8 @@
       "size": {
         "px": 44
       },
+      "min": 44,
+      "max": 44,
       "background": "chrome",
       "resizable": false
     }
