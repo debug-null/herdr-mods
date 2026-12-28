@@ -12,6 +12,7 @@ import {
   run,
   settings,
   theme,
+  window as appWindow,
 } from "herdr";
 
 const ICON = (name) => `mods/routing/icons/${name}.svg`;
@@ -153,7 +154,7 @@ export default class Routing extends View {
     if (checking()) return;
     this.startLoop(cx);
     // 30fps animation clock — ONLY calls cx.notify() when flights/pulses are actually active!
-    cx.timer.every(33, (cx) => this.animTick(cx));
+    cx.timer.every(33, (cx) => { if (appWindow()?.visible !== false) this.animTick(cx); });
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();

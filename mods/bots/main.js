@@ -300,6 +300,7 @@ export default class BotsShelfView extends View {
 
     this.loadBundle(cx, false);
     cx.timer.every(120, (cx) => {
+      if (window()?.visible === false) return;
       const ver = shared(BOTS_VERSION_KEY) || 0;
       if (ver !== this._seenVer) {
         this._seenVer = ver;

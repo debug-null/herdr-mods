@@ -21,6 +21,12 @@ mkdir -p "$APP/mods" "$APP/layouts" "$APP/themes" "$APP/sched" "$APP/board" "$AP
 [ -f "$APP/layouts/scm.json" ] && cp "$APP/layouts/scm.json" "$APP/layouts/scm.json.bak-$TS"
 [ -f "$APP/keys.json" ] && cp "$APP/keys.json" "$APP/keys.json.bak-$TS"
 
+# Keep only the 5 newest timestamped backups of each (hand-named ones are left alone)
+for f in "$APP/layouts/scm.json" "$APP/keys.json"; do
+  ls -1 "$f".bak-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9] 2>/dev/null \
+    | sort -r | tail -n +6 | while IFS= read -r old; do rm -f "$old"; done || true
+done
+
 # 2. Sync mods, layouts, themes
 echo "==> 同步 mods / layouts / themes..."
 rsync -a --exclude='gpui-kit.d.ts' --exclude='jsconfig.json' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \

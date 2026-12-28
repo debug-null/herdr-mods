@@ -143,6 +143,7 @@ export class BotSettings {
     }
 
     cx.timer.every(60, (cx) => {
+      if (window()?.visible === false) return;
       if (!this.isDrawer) {
         const req = shared("bots.inspector.tab");
         if (req?.at > (this._seenTabAt || 0) && ["now", "tools", "self", "settings"].includes(req.tab)) {

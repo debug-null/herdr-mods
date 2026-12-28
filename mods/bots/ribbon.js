@@ -98,6 +98,7 @@ export class BotRibbon {
     }
 
     cx.timer.every(100, (cx) => {
+      if (window()?.visible === false) return;
       const botId = this.shownBot();
       const key = `${botId}|${shared(BOTS_VERSION_KEY) || 0}`;
       if (key !== this._key) {
