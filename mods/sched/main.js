@@ -224,15 +224,16 @@ export default class Sched extends View {
   }
 
   /** 离开表单前确认没有丢东西，再做 go。 */
-  leaveForm(cx, go = () => {}) {
-    if (formDirty(this)) this.form.askLeave = go;
+  /** 表单有未保存的修改时，先把要做的动作存进 askLeave 让用户确认。 */
+  leaveForm(cx, go = () => {}, label = "关闭表单") {
+    if (formDirty(this)) this.form.askLeave = { go, label };
     else { this.form = null; go(cx); }
     this.handle.focus();
     cx.notify();
   }
 
   openForm(opts, cx) {
-    this.leaveForm(cx, (cx) => { this.log = null; initForm(this, opts, cx); });
+    this.leaveForm(cx, (cx) => { this.log = null; initForm(this, opts, cx); }, opts.edit ? "编辑另一个任务" : "新建任务");
   }
 
   afterSave(machine, id, cx) {
@@ -246,19 +247,28 @@ export default class Sched extends View {
   }
 
   select(key, cx) {
-    this.leaveForm(cx, (cx) => {
-      this.log = null;
-      this.confirmDel = null;
-      this.selected = key;
-      this.loadOutput(cx);
-    });
+    const name = this.find(key)?.job?.name || "该任务";
+    this.leaveForm(
+      cx,
+      (cx) => {
+        this.log = null;
+        this.confirmDel = null;
+        this.selected = key;
+        this.loadOutput(cx);
+      },
+      `查看「${name}」`
+    );
   }
 
   openLog(machine, cx) {
-    this.leaveForm(cx, (cx) => {
-      this.log = { machine, lines: [], loading: true, error: null };
-      this.loadLog(cx);
-    });
+    this.leaveForm(
+      cx,
+      (cx) => {
+        this.log = { machine, lines: [], loading: true, error: null };
+        this.loadLog(cx);
+      },
+      "查看引擎日志"
+    );
   }
 
   loadLog(cx) {

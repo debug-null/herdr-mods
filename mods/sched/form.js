@@ -458,7 +458,8 @@ function actionFields(view, t) {
 export function renderForm(view, t) {
   const f = view.form;
   const machine = machineField(view, t);
-  const status = f.askLeave ? "有未保存的修改" : f.errs.save || (Object.keys(f.errs).length ? "有内容需要修改" : "");
+  if (typeof f.askLeave === "function") f.askLeave = { go: f.askLeave, label: "切换" }; // 热重载前的旧状态
+  const status = f.askLeave ? `有未保存的修改，${f.askLeave.label}将放弃它们` : f.errs.save || (Object.keys(f.errs).length ? "有内容需要修改" : "");
   return v_flex()
     .id("sched-form")
     .size_full()
@@ -536,7 +537,7 @@ export function renderForm(view, t) {
           f.askLeave
             ? [
                 button("form-stay", "继续编辑", (_e, cx) => { f.askLeave = null; cx.notify(); }, t),
-                button("form-drop", "放弃修改", (_e, cx) => { const go = f.askLeave; view.form = null; go(cx); cx.notify(); }, t, { kind: "danger" }),
+                button("form-drop", `放弃修改并${f.askLeave.label}`, (_e, cx) => { const { go } = f.askLeave; view.form = null; go(cx); cx.notify(); }, t, { kind: "danger" }),
               ]
             : [
                 button("form-cancel", "取消", (_e, cx) => view.leaveForm(cx), t),
